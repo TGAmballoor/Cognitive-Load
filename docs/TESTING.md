@@ -10,7 +10,7 @@ python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-The suite validates role authentication, participant signed tokens, protected tracking routes, eye-metric persistence, keyboard summaries, mouse summaries, monitoring dashboards, LLM request handling, code execution integration, and database schema evolution.
+The suite validates role authentication, participant signed tokens, protected tracking routes, eye-metric persistence, keyboard summaries, mouse summaries, cognitive-load dashboards, LLM request handling, code execution integration, and database schema evolution.
 
 ## JavaScript syntax validation
 
@@ -30,7 +30,7 @@ node --check frontend\mouse_tracker.js
 4. Confirm automatic eye baseline calibration completes while the participant keeps their face visible, then verify eye samples appear in the Admin tracking view.
 5. Type and use Backspace, then confirm the keyboard summary contains `backspace_count` and `thinking_pause_seconds`.
 6. Scroll up and down, then confirm the mouse summary contains the correct direction counts and timestamps.
-7. Confirm Host monitoring updates while the participant session is active.
+7. Confirm Host participant status and supported tracking totals after a session.
 8. Test the configured LLM provider separately; external providers require valid keys or a running local Ollama service.
 
 ## Mandatory webcam and automatic eye-baseline flow

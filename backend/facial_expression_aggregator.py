@@ -42,9 +42,9 @@ class SecondEmotionAggregator:
     )
 
     def __post_init__(self) -> None:
-        if self.elapsed_second < 0:
+        if self.elapsed_second < 1:
             raise ValueError(
-                "elapsed_second cannot be negative."
+                "elapsed_second must start from 1."
             )
 
         if self.expected_frames < 1:
@@ -277,13 +277,19 @@ class SecondEmotionAggregator:
             if votes == highest_vote_count
         ]
 
-        # 1. A clear majority exists.
-        if len(tied_emotions) == 1:
+        # 1. A strict majority exists. A plurality such as 2/4 is not enough
+        # to label the second as a clear majority.
+        if len(tied_emotions) == 1 and highest_vote_count > len(self._emotions) / 2:
             return (
                 tied_emotions[0],
                 highest_vote_count,
                 "clear_majority",
             )
+
+        # A unique plurality without a strict majority is not sufficiently
+        # decisive for the confidence/tie rules below.
+        if len(tied_emotions) == 1:
+            return ("unknown", highest_vote_count, "no_strict_majority")
 
         # 2. In a tie, use the last two valid frames
         # only when both frames agree.

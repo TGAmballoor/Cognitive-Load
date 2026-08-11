@@ -256,25 +256,25 @@ def _percentile(data: list[float], p: float) -> float:
 
 def calculate_question_feature_rates(row: dict[str, Any]) -> dict[str, Any]:
     """Calculate duration-normalized feature rates and affect ratios for a Question-Level record."""
-    duration_seconds = safe_float(row.get("duration_seconds") or row.get("seconds_recorded"), 0.0) or 0.0
+    duration_seconds = max(0.0, safe_float(row.get("duration_seconds") or row.get("seconds_recorded"), 0.0) or 0.0)
     duration_minutes = max(duration_seconds, 1e-6) / 60.0
 
     # Event counts
-    total_blink_events = safe_float(row.get("total_blink_events"), 0.0) or 0.0
-    total_saccades = safe_float(row.get("total_saccades"), 0.0) or 0.0
-    total_gaze_changes = safe_float(row.get("total_gaze_changes"), 0.0) or 0.0
+    total_blink_events = max(0.0, safe_float(row.get("total_blink_events"), 0.0) or 0.0)
+    total_saccades = max(0.0, safe_float(row.get("total_saccades"), 0.0) or 0.0)
+    total_gaze_changes = max(0.0, safe_float(row.get("total_gaze_changes"), 0.0) or 0.0)
 
-    total_emotion_changes = safe_float(row.get("total_emotion_changes"), 0.0) or 0.0
-    dominant_emotion_transition_count = safe_float(row.get("dominant_emotion_transition_count"), 0.0) or 0.0
+    total_emotion_changes = max(0.0, safe_float(row.get("total_emotion_changes"), 0.0) or 0.0)
+    dominant_emotion_transition_count = max(0.0, safe_float(row.get("dominant_emotion_transition_count"), 0.0) or 0.0)
 
-    thinking_pause_count = safe_float(row.get("thinking_pause_count"), 0.0) or 0.0
+    thinking_pause_count = max(0.0, safe_float(row.get("thinking_pause_count"), 0.0) or 0.0)
 
-    total_mouse_moves = safe_float(row.get("total_mouse_moves"), 0.0) or 0.0
-    total_cursor_distance_px = safe_float(row.get("total_cursor_distance_px"), 0.0) or 0.0
-    total_scroll_count = safe_float(row.get("total_scroll_count"), 0.0) or 0.0
+    total_mouse_moves = max(0.0, safe_float(row.get("total_mouse_moves"), 0.0) or 0.0)
+    total_cursor_distance_px = max(0.0, safe_float(row.get("total_cursor_distance_px"), 0.0) or 0.0)
+    total_scroll_count = max(0.0, safe_float(row.get("total_scroll_count"), 0.0) or 0.0)
 
-    total_prompts = safe_float(row.get("total_prompts"), 0.0) or 0.0
-    prompt_sent_seconds = safe_float(row.get("prompt_sent_seconds") or row.get("prompt_active_seconds"), 0.0) or 0.0
+    total_prompts = max(0.0, safe_float(row.get("total_prompts"), 0.0) or 0.0)
+    prompt_sent_seconds = max(0.0, safe_float(row.get("prompt_sent_seconds") or row.get("prompt_active_seconds"), 0.0) or 0.0)
 
     # Ratios
     neutral_ratio = safe_float(row.get("neutral_ratio"), 1.0) or 0.0
@@ -331,10 +331,10 @@ def calculate_data_quality_score(row: dict[str, Any]) -> float:
     Q = 0.30*camera_available_ratio + 0.20*behavior_available_ratio + 0.20*mean_tracking_confidence
         + 0.20*face_detected_ratio + 0.10*valid_eye_ratio
     """
-    camera_available_ratio = safe_float(row.get("camera_available_ratio"), 0.0) or 0.0
-    behavior_available_ratio = safe_float(row.get("behavior_available_ratio"), 0.0) or 0.0
-    mean_tracking_confidence = safe_float(row.get("mean_tracking_confidence"), 0.0) or 0.0
-    face_detected_ratio = safe_float(row.get("face_detected_ratio"), 0.0) or 0.0
+    camera_available_ratio = clip(safe_float(row.get("camera_available_ratio"), 0.0) or 0.0)
+    behavior_available_ratio = clip(safe_float(row.get("behavior_available_ratio"), 0.0) or 0.0)
+    mean_tracking_confidence = clip(safe_float(row.get("mean_tracking_confidence"), 0.0) or 0.0)
+    face_detected_ratio = clip(safe_float(row.get("face_detected_ratio"), 0.0) or 0.0)
 
     total_eye_samples = safe_float(row.get("total_eye_samples"), 0.0) or 0.0
     valid_eye_metric_samples = safe_float(row.get("valid_eye_metric_samples"), 0.0) or 0.0
@@ -1018,7 +1018,26 @@ def build_session_cognitive_load(
         pid = str(r.get("participant_id", ""))
         qid = str(r.get("question_id", ""))
         tnum = safe_int(r.get("task_number"), 1)
-        by_q_key[(pid, qid, tnum)] = r
+        key = (pid, qid, tnum)
+        current = by_q_key.get(key)
+        if current is None:
+            by_q_key[key] = r
+            continue
+        # Prefer the newest persisted record. If older callers provide no
+        # timestamp/id, use a stable serialized tie-breaker instead of input
+        # order so rebuilds are deterministic.
+        current_key = (
+            str(current.get("received_at", "")),
+            safe_int(current.get("id"), 0),
+            json.dumps(current, sort_keys=True, default=str),
+        )
+        candidate_key = (
+            str(r.get("received_at", "")),
+            safe_int(r.get("id"), 0),
+            json.dumps(r, sort_keys=True, default=str),
+        )
+        if candidate_key > current_key:
+            by_q_key[key] = r
 
     valid_rows = list(by_q_key.values())
     if not valid_rows:

@@ -1,0 +1,158 @@
+{
+  "version": "V1.0-synthetic-20260812",
+  "created_at": "2026-08-12T00:00:00+00:00",
+  "sample_count": 400,
+  "features": {
+    "mean_ear": {
+      "available": true,
+      "p05": 0.244956,
+      "p95": 0.322766,
+      "median": 0.283073,
+      "p95_absolute_deviation": 0.046942
+    },
+    "mean_perclos": {
+      "available": true,
+      "p05": 0.135102,
+      "p95": 0.345624,
+      "median": 0.239154,
+      "p95_absolute_deviation": 0.124948
+    },
+    "blink_rate_per_min": {
+      "available": true,
+      "p05": 21.602156,
+      "p95": 41.896406,
+      "median": 32.09155,
+      "p95_absolute_deviation": 11.567536
+    },
+    "mean_blink_latency_ms": {
+      "available": true,
+      "p05": 179.283049,
+      "p95": 362.563267,
+      "median": 273.082132,
+      "p95_absolute_deviation": 104.410681
+    },
+    "saccade_rate_per_min": {
+      "available": true,
+      "p05": 28.105974,
+      "p95": 53.32465,
+      "median": 41.62093,
+      "p95_absolute_deviation": 14.70031
+    },
+    "gaze_change_rate_per_min": {
+      "available": true,
+      "p05": 23.940079,
+      "p95": 56.426491,
+      "median": 40.570778,
+      "p95_absolute_deviation": 18.398032
+    },
+    "emotion_change_rate_per_min": {
+      "available": true,
+      "p05": 3.543152,
+      "p95": 11.589825,
+      "median": 7.737241,
+      "p95_absolute_deviation": 4.850009
+    },
+    "emotion_transition_rate_per_min": {
+      "available": true,
+      "p05": 2.597715,
+      "p95": 8.078665,
+      "median": 5.410651,
+      "p95_absolute_deviation": 3.179164
+    },
+    "non_neutral_ratio": {
+      "available": true,
+      "p05": 0.204759,
+      "p95": 0.539732,
+      "median": 0.367896,
+      "p95_absolute_deviation": 0.194045
+    },
+    "negative_affect_ratio": {
+      "available": true,
+      "p05": 0.061672,
+      "p95": 0.263054,
+      "median": 0.16527,
+      "p95_absolute_deviation": 0.112726
+    },
+    "backspace_rate": {
+      "available": true,
+      "p05": 0.048171,
+      "p95": 0.182931,
+      "median": 0.121394,
+      "p95_absolute_deviation": 0.076701
+    },
+    "thinking_pause_rate_per_min": {
+      "available": true,
+      "p05": 0.953873,
+      "p95": 4.307661,
+      "median": 2.777776,
+      "p95_absolute_deviation": 1.957618
+    },
+    "mean_thinking_pause_seconds": {
+      "available": true,
+      "p05": 0.839776,
+      "p95": 2.173688,
+      "median": 1.525366,
+      "p95_absolute_deviation": 0.82236
+    },
+    "max_thinking_pause_seconds": {
+      "available": true,
+      "p05": 2.359073,
+      "p95": 5.312526,
+      "median": 3.916588,
+      "p95_absolute_deviation": 1.682415
+    },
+    "scroll_rate_per_min": {
+      "available": true,
+      "p05": 1.303368,
+      "p95": 7.442129,
+      "median": 4.356731,
+      "p95_absolute_deviation": 3.653711
+    },
+    "cursor_distance_rate_px_per_sec": {
+      "available": true,
+      "p05": 299.007609,
+      "p95": 810.4389,
+      "median": 565.354141,
+      "p95_absolute_deviation": 301.178937
+    },
+    "mouse_move_rate_per_min": {
+      "available": true,
+      "p05": 51.988964,
+      "p95": 127.632787,
+      "median": 89.37886,
+      "p95_absolute_deviation": 44.06089
+    },
+    "prompt_rate_per_min": {
+      "available": true,
+      "p05": 0.0,
+      "p95": 1.594454,
+      "median": 0.991806,
+      "p95_absolute_deviation": 0.991806
+    },
+    "reprompt_rate_per_min": {
+      "available": true,
+      "p05": 0.0,
+      "p95": 1.150061,
+      "median": 0.494376,
+      "p95_absolute_deviation": 0.655685
+    },
+    "average_prompt_length_words": {
+      "available": true,
+      "p05": 8.256576,
+      "p95": 26.684648,
+      "median": 17.514459,
+      "p95_absolute_deviation": 10.862406
+    },
+    "max_prompt_length_words": {
+      "available": true,
+      "p05": 19.401228,
+      "p95": 49.270826,
+      "median": 35.518338,
+      "p95_absolute_deviation": 17.617956
+    },
+    "prompt_active_ratio": {
+      "available": false,
+      "reason": "insufficient_reference_data"
+    }
+  }
+}

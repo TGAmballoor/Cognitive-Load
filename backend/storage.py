@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -183,6 +184,7 @@ class SqliteStorage:
     def __init__(self, db_path: str | Path) -> None:
         self.backend = "sqlite"
         self.db_path = str(db_path)
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
 
     @staticmethod
@@ -343,9 +345,12 @@ def create_storage(database_url: str) -> PostgresStorage | SqliteStorage:
             if pg_storage.health_check():
                 logger.info("Successfully connected to PostgreSQL database")
                 return pg_storage
-            logger.warning("PostgreSQL health check failed. Falling back to SQLite storage.")
+            logger.warning("PostgreSQL health check failed.")
         except Exception as exc:
-            logger.warning("PostgreSQL connection error (%s). Falling back to SQLite storage.", exc)
+            logger.warning("PostgreSQL connection error (%s).", exc)
+
+        if os.getenv("ALLOW_SQLITE_FALLBACK", "false").strip().lower() not in {"1", "true", "yes"}:
+            raise RuntimeError("DATABASE_URL points to PostgreSQL but the database is unavailable")
 
     sqlite_path = ""
     if database_url and ("sqlite" in database_url or database_url.endswith(".sqlite3")):

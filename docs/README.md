@@ -101,14 +101,9 @@ the API at `http://127.0.0.1:8002/`.
   Idle autosaves and final submission upsert one `keyboard_tracking` row per
   participant and question, including speed, pauses, corrections, paste count,
   response latency, and answer length metrics.
-- Active participants send a progress heartbeat every ten seconds. The authenticated
-  Admin dashboard provides platform-wide participant, session, answer, chat, keyboard,
-  vision and monitoring information.
-- Host is an orchestrator agent, not a second administrator. It dispatches each
-  heartbeat to Progress, Activity, Technical, Wellbeing, and Summary specialist agents,
-  then consolidates their explainable findings. Agents may flag inactivity, repeated
-  tab switching, missing vision telemetry, and high fatigue, but cannot score, accuse,
-  reject, terminate, or penalize participants.
+- The application records only the five supported cognitive-load signal groups:
+  eye, facial expression, mouse, keyboard, and prompting. No additional physiology
+  or wellness telemetry is collected or persisted.
 - Camera access from another device requires HTTPS; browsers allow HTTP camera access
   only on localhost. Assessment entry still works when camera permission is unavailable.
 

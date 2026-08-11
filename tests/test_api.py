@@ -2,14 +2,10 @@ from __future__ import annotations
 
 import os
 import sys
-import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from unittest.mock import AsyncMock
-
-# Ensure temporary files use workspace drive with free disk space
-if Path("F:/temp").exists():
-    tempfile.tempdir = "F:/temp"
 
 from fastapi.testclient import TestClient
 
@@ -20,6 +16,7 @@ os.environ.setdefault("ADMIN_PASSWORD", TEST_ADMIN_PASSWORD)
 os.environ.setdefault("HOST_USERNAME", "host")
 os.environ.setdefault("HOST_PASSWORD", TEST_HOST_PASSWORD)
 os.environ.setdefault("PARTICIPANT_TOKEN_SECRET", "test-participant-secret")
+os.environ.setdefault("ALLOW_SQLITE_FALLBACK", "true")
 
 BACKEND_DIR = Path(__file__).resolve().parents[1] / "backend"
 sys.path.insert(0, str(BACKEND_DIR))
@@ -31,8 +28,10 @@ from vision_analysis import VisionState
 
 class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp_dir = tempfile.TemporaryDirectory()
-        main.storage = SqliteStorage(Path(self.temp_dir.name) / "test.sqlite3")
+        # The managed runner denies SQLite access inside OS temp directories.
+        # Keep each test database in this writable checkout instead.
+        self.db_path = Path(__file__).resolve().parents[1] / f".test-{uuid.uuid4().hex}.sqlite3"
+        main.storage = SqliteStorage(self.db_path)
         main.AUTH_TOKENS.clear()
         main.SESSION_STATE.clear()
         main.LOGIN_FAILURES.clear()
@@ -40,7 +39,7 @@ class ApiTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.client.close()
-        self.temp_dir.cleanup()
+        self.db_path.unlink(missing_ok=True)
 
     def start_participant(self, name: str = "Test Participant") -> tuple[dict, dict[str, str]]:
         response = self.client.post(
@@ -57,6 +56,37 @@ class ApiTests(unittest.TestCase):
         session = response.json()
         return session, {"Authorization": f"Bearer {session['participant_session_token']}"}
 
+    def start_question(self, session: dict, headers: dict[str, str], question_id: str = "C1-MAIN") -> None:
+        assessment = self.client.post(
+            "/api/sessions/assessment-start",
+            headers=headers,
+            json={
+                "participant_id": session["participant_id"],
+                "assessment_started_at": "2026-08-12T00:00:00+00:00",
+                "camera_permission": "granted",
+                "calibration_status": "test",
+            },
+        )
+        self.assertIn(assessment.status_code, (200, 409))
+        task_number = main.QUESTION_TASK_MAP[question_id]
+        subquestion_number = 2 if question_id.endswith("SUB1") else 1
+        response = self.client.post(
+            "/api/questions/start",
+            headers=headers,
+            json={
+                "participant_id": session["participant_id"],
+                "topic_id": question_id.split("-", 1)[0],
+                "question_id": question_id,
+                "question_number": task_number,
+                "subquestion_number": subquestion_number,
+                "question_part": "Main Question",
+                "llm": "Groq",
+                "trial_number": 1,
+                "started_at": "2026-08-12T00:00:00+00:00",
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+
     def test_role_token_is_required_and_logout_revokes_it(self) -> None:
         self.assertEqual(self.client.get("/api/auth/me").status_code, 401)
         response = self.client.post(
@@ -69,6 +99,62 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/auth/me", headers=headers).json()["role"], "admin")
         self.assertEqual(self.client.post("/api/auth/logout", headers=headers).status_code, 200)
         self.assertEqual(self.client.get("/api/auth/me", headers=headers).status_code, 401)
+
+    def test_question_and_rating_require_assessment_lifecycle(self) -> None:
+        session, headers = self.start_participant("Lifecycle Test")
+        participant_id = session["participant_id"]
+        question = {
+            "participant_id": participant_id,
+            "question_id": "C1-MAIN",
+            "question_number": 1,
+            "llm": "Groq",
+            "started_at": "2026-08-12T00:00:00Z",
+        }
+        self.assertEqual(self.client.post("/api/questions/start", headers=headers, json=question).status_code, 409)
+        rating = {
+            "participant_id": participant_id,
+            "question_id": "C1-MAIN",
+            "task_number": 1,
+            "mental_demand": 5,
+            "physical_demand": 5,
+            "temporal_demand": 5,
+            "performance": 5,
+            "effort": 5,
+            "frustration": 5,
+        }
+        self.assertEqual(self.client.post("/api/questions/workload-rating", headers=headers, json=rating).status_code, 409)
+        self.assertEqual(
+            self.client.post(
+                "/api/sessions/assessment-start",
+                headers=headers,
+                json={"participant_id": participant_id, "assessment_started_at": "2026-08-12T00:00:00Z"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.client.post("/api/questions/start", headers=headers, json=question).status_code, 200)
+
+    def test_answer_retry_is_idempotent(self) -> None:
+        session, headers = self.start_participant("Answer Retry Test")
+        self.start_question(session, headers)
+        answer = {
+            "participant_id": session["participant_id"],
+            "question_id": "C1-MAIN",
+            "question_number": 1,
+            "subquestion_number": 1,
+            "llm": "Groq",
+            "trial_number": 1,
+            "answer": "A valid answer that is long enough.",
+            "started_at": "2026-08-12T00:00:00Z",
+            "submitted_at": "2026-08-12T00:01:00Z",
+            "duration_seconds": 60,
+        }
+        first = self.client.post("/api/answers/submit", headers=headers, json=answer)
+        second = self.client.post("/api/answers/submit", headers=headers, json=answer)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertTrue(second.json()["duplicate"])
+        rows = [row for row in main.storage.list_records("answers", 20) if row.get("question_id") == "C1-MAIN"]
+        self.assertEqual(len(rows), 1)
 
     def test_prompt_sentiment_recognizes_normal_positive_and_negative_phrases(self) -> None:
         self.assertEqual(main.analyze_prompt_sentiment("Thank you, that was very helpful."), "Positive")
@@ -279,13 +365,11 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(captured["payload"]["options"]["num_predict"], main.OLLAMA_NUM_PREDICT)
         self.assertEqual(captured["payload"]["options"]["num_ctx"], main.OLLAMA_NUM_CTX)
 
-    def test_streaming_chat_searches_web_and_emits_tokens(self) -> None:
+    def test_streaming_chat_uses_current_question_context_and_emits_tokens(self) -> None:
         original_search = main.web_search
         original_stream = main.stream_llm
         captured: dict[str, object] = {}
-        main.web_search = lambda query: [{
-            "title": "Example result", "url": "https://example.com/fact", "snippet": "A useful fact"
-        }]
+        main.web_search = lambda _query: self.fail("Assessment chat must not search unrelated web content")
 
         def fake_stream(provider, messages):
             captured["provider"] = provider
@@ -295,13 +379,17 @@ class ApiTests(unittest.TestCase):
 
         main.stream_llm = fake_stream
         session, headers = self.start_participant("Streaming Test")
+        self.start_question(session, headers)
         try:
             response = self.client.post(
                 "/api/llm/chat/stream",
                 headers=headers,
                 json={
-                    "participant_id": session["participant_id"], "question_id": "Q1",
+                    "participant_id": session["participant_id"], "question_id": "C1-MAIN",
+                    "question_number": 1,
                     "provider": "Groq", "message": "Find this fact", "history": [],
+                    "programming_language": "java",
+                    "code_draft": "public class NumberClassifier {}",
                 },
             )
         finally:
@@ -312,7 +400,14 @@ class ApiTests(unittest.TestCase):
         events = [main.json.loads(line) for line in response.text.splitlines()]
         self.assertEqual([event["content"] for event in events if event["type"] == "token"], ["streamed ", "answer"])
         self.assertEqual(captured["provider"], "Groq")
-        self.assertIn("https://example.com/fact", captured["messages"][1]["content"])
+        system_context = captured["messages"][0]["content"]
+        self.assertIn("Build a number classifier", system_context)
+        self.assertIn("reads a number and reports whether it is positive, negative, or zero", system_context)
+        self.assertIn("### Code", system_context)
+        self.assertIn("one fenced code block", system_context)
+        self.assertIn("Selected programming language: java", system_context)
+        self.assertIn("public class NumberClassifier {}", system_context)
+        self.assertNotIn("Give.do", system_context)
         self.assertEqual(events[-1]["type"], "done")
 
     def test_streaming_ollama_skips_web_search(self) -> None:
@@ -321,12 +416,14 @@ class ApiTests(unittest.TestCase):
         main.web_search = lambda _query: self.fail("Ollama should answer without web-search latency")
         main.stream_llm = lambda _provider, _messages: iter(("fast ", "answer"))
         session, headers = self.start_participant("Ollama Streaming Test")
+        self.start_question(session, headers)
         try:
             response = self.client.post(
                 "/api/llm/chat/stream",
                 headers=headers,
                 json={
-                    "participant_id": session["participant_id"], "question_id": "Q1",
+                    "participant_id": session["participant_id"], "question_id": "C1-MAIN",
+                    "question_number": 1,
                     "provider": "Ollama", "message": "Explain this code", "history": [],
                 },
             )
@@ -338,6 +435,65 @@ class ApiTests(unittest.TestCase):
         events = [main.json.loads(line) for line in response.text.splitlines()]
         self.assertEqual([event["content"] for event in events if event["type"] == "token"], ["fast ", "answer"])
         self.assertEqual([event for event in events if event["type"] == "sources"][0]["sources"], [])
+
+    def test_groq_generates_valid_diverse_question_set(self) -> None:
+        class FakeCompletions:
+            @staticmethod
+            def create(**_kwargs):
+                content = main.json.dumps({
+                    "questions": [
+                        {"topic": "Generated coding", "subquestions": [
+                            {"title": "Write a checker", "text": "Design the condition flow."},
+                            {"title": "Test the checker", "text": "Choose representative test cases."},
+                        ]},
+                        {"topic": "Generated logic", "subquestions": [
+                            {"title": "Find the order", "text": "Apply each constraint systematically."},
+                            {"title": "Explain the proof", "text": "Show why alternatives fail."},
+                        ]},
+                        {"topic": "Generated arithmetic", "subquestions": [
+                            {"title": "Compute the result", "text": "Separate the relevant quantities."},
+                            {"title": "Check the method", "text": "Verify the units and assumptions."},
+                        ]},
+                    ]
+                })
+                return type("Completion", (), {
+                    "choices": [type("Choice", (), {
+                        "message": type("Message", (), {"content": content})()
+                    })()]
+                })()
+
+        fake_client = type("Client", (), {"chat": type("Chat", (), {"completions": FakeCompletions()})()})()
+        original_client = main.groq_client
+        main.groq_client = lambda: fake_client
+        try:
+            session, headers = self.start_participant("Generated Questions")
+            response = self.client.post(
+                "/api/questions/generate",
+                headers=headers,
+                json={
+                    "participant_id": session["participant_id"],
+                    "full_name": "Generated Questions",
+                    "age_group": "18-22",
+                    "domain": "Computer Science",
+                    "ai_familiarity": "Beginner",
+                },
+            )
+        finally:
+            main.groq_client = original_client
+
+        self.assertEqual(response.status_code, 200)
+        generated = response.json()
+        self.assertEqual(generated["generated_by"], "Groq")
+        self.assertEqual([question["id"] for question in generated["questions"]], ["C1", "L1", "A3"])
+        self.assertEqual(
+            [question["category"] for question in generated["questions"]],
+            ["Coding & Programming", "Logical Reasoning", "Quantitative Aptitude"],
+        )
+        self.assertEqual(generated["questions"][0]["subquestions"][0]["id"], "C1-MAIN")
+        self.assertEqual(
+            main._question_context("C1-MAIN", session["participant_id"])["title"],
+            "Write a checker",
+        )
 
     def test_eye_metrics_are_persisted_in_unified_tracking_table(self) -> None:
         original = main.eye_tracking_analyzer.analyze_eye_frame
@@ -537,29 +693,8 @@ class ApiTests(unittest.TestCase):
             columns = {item[1] for item in connection.execute("PRAGMA table_info(tracking_data)").fetchall()}
         self.assertNotIn("cursor_samples", columns)
 
-    def test_monitoring_dashboard_is_protected_and_reports_watcher_alerts(self) -> None:
-        participant, participant_headers = self.start_participant("Dashboard Participant")
-        heartbeat = self.client.put(
-            "/api/monitoring/heartbeat",
-            headers=participant_headers,
-            json={
-                "participant_id": participant["participant_id"],
-                "status": "active",
-                "question_id": "C1-MAIN",
-                "question_number": 1,
-                "progress_percent": 10,
-                "question_started": True,
-                "inactivity_seconds": 75,
-                "tab_switches": 3,
-                "vision_status": "No face detected",
-                "fatigue": "high",
-                "captured_at": "2026-08-01T00:00:00Z",
-            },
-        )
-        self.assertEqual(heartbeat.status_code, 200)
-        self.assertEqual(heartbeat.json()["watcher_state"], "attention")
-        self.assertEqual(len(heartbeat.json()["alerts"]), 4)
-        self.assertEqual(len(heartbeat.json()["agent_reports"]), 5)
+    def test_dashboard_is_protected_and_has_only_cognitive_load_tracking(self) -> None:
+        participant, _participant_headers = self.start_participant("Dashboard Participant")
         self.assertEqual(self.client.get("/api/dashboard/overview").status_code, 401)
         login = self.client.post(
             "/api/auth/host/login",
@@ -572,12 +707,11 @@ class ApiTests(unittest.TestCase):
         )
         self.assertEqual(dashboard.status_code, 200)
         self.assertEqual(dashboard.json()["participants"][0]["participant_id"], participant["participant_id"])
-        self.assertEqual(dashboard.json()["summary"]["participants_needing_attention"], 1)
         self.assertEqual(dashboard.json()["role"], "host")
-        self.assertEqual(len(dashboard.json()["host_agent"]["specialist_agents"]), 5)
+        self.assertEqual(dashboard.json()["tracking_scope"], ["eye", "facial", "mouse", "keyboard", "prompting"])
         host_participant = dashboard.json()["participants"][0]
         self.assertEqual(host_participant["participant_id"], participant["participant_id"])
-        self.assertEqual(host_participant["session_duration_seconds"], "0")
+        self.assertEqual(host_participant["session_duration_seconds"], 0)
         self.assertNotIn("agent_reports", host_participant)
 
         admin_login = self.client.post(
@@ -660,10 +794,6 @@ class ApiTests(unittest.TestCase):
             ("put", "/api/mouse", {
                 "participant_id": participant_id,
                 "question_id": "C1-MAIN",
-            }),
-            ("put", "/api/monitoring/heartbeat", {
-                "participant_id": participant_id,
-                "captured_at": "2026-08-05T12:01:00Z",
             }),
             ("post", "/api/llm/chat/stream", {
                 "participant_id": participant_id,
@@ -751,6 +881,7 @@ class ApiTests(unittest.TestCase):
     def test_nasa_tlx_workload_rating_validation_and_calculation(self) -> None:
         session, headers = self.start_participant("NASA TLX Validation Participant")
         p_id = session["participant_id"]
+        self.start_question(session, headers, "C1-MAIN")
 
         # Reject values < 1
         r_zero = self.client.post(
@@ -848,6 +979,7 @@ class ApiTests(unittest.TestCase):
     def test_workload_rating_updates_correct_participant_and_question(self) -> None:
         session, headers = self.start_participant("Rating Update Test")
         p_id = session["participant_id"]
+        self.start_question(session, headers, "C1-MAIN")
 
         # Insert second level rows for C1-MAIN
         for sec in range(1, 4):
@@ -897,6 +1029,7 @@ class ApiTests(unittest.TestCase):
     def test_workload_rating_upsert_prevents_duplicate_question_summary_rows(self) -> None:
         session, headers = self.start_participant("Upsert Test")
         p_id = session["participant_id"]
+        self.start_question(session, headers, "L1-MAIN")
 
         for sec in range(1, 3):
             self.client.post(
@@ -951,6 +1084,7 @@ class ApiTests(unittest.TestCase):
             ("C1-SUB1", 1, 5.0),
             ("L1-MAIN", 2, 9.0),
         ):
+            self.start_question(session, headers, q_id)
             self.client.post(
                 "/api/multimodal-tracking/second",
                 headers=headers,
@@ -1878,6 +2012,70 @@ class ApiTests(unittest.TestCase):
         prof = build_normalization_profile(rows)
         # Because only 1 row had valid mouse tracking, sample count for mouse features < 2 -> available = False
         self.assertFalse(prof["features"]["mouse_move_rate_per_min"]["available"])
+
+    def test_late_modality_merges_without_erasing_first_modality(self) -> None:
+        session, headers = self.start_participant("Delayed Modality Test")
+        participant_id = session["participant_id"]
+        camera = {
+            "participant_id": participant_id,
+            "question_id": "C1-MAIN",
+            "task_number": 1,
+            "elapsed_second": 1,
+            "first_frame_id": 1,
+            "last_frame_id": 5,
+            "frame_count": 5,
+            "first_captured_at": "2026-08-12T00:00:00+00:00",
+            "last_captured_at": "2026-08-12T00:00:00.800000+00:00",
+            "eye_sample_count": 5,
+            "dominant_gaze": "center",
+        }
+        behavior = {
+            "participant_id": participant_id,
+            "question_id": "C1-MAIN",
+            "task_number": 1,
+            "elapsed_second": 1,
+            "captured_at": "2026-08-12T00:00:00+00:00",
+            "keypress_count": 3,
+            "mouse_move_count": 4,
+            "prompt_sent": True,
+            "prompt_length_words": 5,
+            "prompt_sentiment": "neutral",
+        }
+
+        first = self.client.post(
+            "/api/multimodal-tracking/second",
+            headers=headers,
+            json={
+                "participant_id": participant_id,
+                "question_id": "C1-MAIN",
+                "task_number": 1,
+                "elapsed_second": 1,
+                "camera": camera,
+            },
+        )
+        second = self.client.post(
+            "/api/multimodal-tracking/second",
+            headers=headers,
+            json={
+                "participant_id": participant_id,
+                "question_id": "C1-MAIN",
+                "task_number": 1,
+                "elapsed_second": 1,
+                "behavior": behavior,
+            },
+        )
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        rows = [
+            row for row in main.storage.list_records("tracking_data", 100)
+            if row.get("component_type") == "multimodal_tracking"
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["camera_available"], "1")
+        self.assertEqual(rows[0]["behavior_available"], "1")
+        self.assertEqual(rows[0]["frame_count"], "5")
+        self.assertEqual(rows[0]["keypress_count"], "3")
 
     @staticmethod
     def _admin_password() -> str:

@@ -274,6 +274,12 @@ button:disabled { opacity:.45; cursor:not-allowed; }
 .message { padding:13px 15px; border-radius:14px; margin:10px 0; line-height:1.55; white-space:pre-wrap; }
 .message.user { background:#11408b; margin-left:38px; }
 .message.assistant { background:#10243d; border:1px solid #213d5d; margin-right:20px; }
+.message.assistant .guidance-heading { display:block; color:#38dd9a; font-size:1.02em; margin:4px 0 8px; }
+.message.assistant code { color:#ffd166; background:rgba(0,0,0,.2); padding:2px 5px; border-radius:4px; }
+.message.assistant .guidance-bullet, .message.assistant .guidance-step { display:block; margin:5px 0; }
+.message.assistant .guidance-code { position:relative; margin:12px 0; padding:28px 14px 14px; overflow:auto; background:#091522; border:1px solid #2a4864; border-radius:10px; white-space:pre; }
+.message.assistant .guidance-code code { color:#e8f1f8; background:none; padding:0; }
+.message.assistant .guidance-code-language { position:absolute; top:7px; left:12px; color:#38dd9a; font-size:.75rem; text-transform:uppercase; letter-spacing:.05em; }
 .chat-row { display:grid; grid-template-columns:1fr auto; gap:10px; }
 .chat-input { min-height:50px; }
 .progress { display:flex; align-items:center; gap:8px; justify-content:center; margin-top:12px; }

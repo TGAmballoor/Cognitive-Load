@@ -93,6 +93,7 @@ HOST_PASSWORD = os.getenv("HOST_PASSWORD", "")
 DASHBOARD_USERNAME = os.getenv("DASHBOARD_USERNAME", "").strip()
 DASHBOARD_PASSWORD = os.getenv("DASHBOARD_PASSWORD", "")
 TOKEN_TTL_MINUTES = int(os.getenv("TOKEN_TTL_MINUTES", "60"))
+ASSESSMENT_LIMIT_SECONDS = 60 * 60
 AUTH_TOKENS: dict[str, tuple[str, datetime]] = {}
 AUTH_LOCK = threading.Lock()
 LOGIN_FAILURES: dict[str, list[float]] = {}
@@ -258,6 +259,64 @@ QUESTION_DIFFICULTY_MAP = {
     "A3-SUB1": "Medium",
 }
 
+QUESTION_TASK_MAP = {
+    "C1-MAIN": 1,
+    "C1-SUB1": 1,
+    "L1-MAIN": 2,
+    "L1-SUB1": 2,
+    "A3-MAIN": 3,
+    "A3-SUB1": 3,
+}
+
+QUESTION_CONTEXT = {
+    "C1-MAIN": {
+        "category": "Coding & Programming",
+        "difficulty": "Easy",
+        "title": "Generate a Java or Python number-checking program",
+        "text": "Write a prompt to generate a Java or Python program that checks whether a number is positive, negative, or zero.",
+    },
+    "C1-SUB1": {
+        "category": "Coding & Programming",
+        "difficulty": "Easy",
+        "title": "Explain and test the conditions",
+        "text": "Explain how the generated program handles the positive, negative, and zero conditions. Provide one test input and expected output for each condition.",
+    },
+    "L1-MAIN": {
+        "category": "Logical Reasoning",
+        "difficulty": "Easy",
+        "title": "Determine the seating order",
+        "text": "Four friends—A, B, C, and D—sit in a row. A sits at one end, B sits immediately to the right of C, and D is not adjacent to A. Determine the final seating order.",
+    },
+    "L1-SUB1": {
+        "category": "Logical Reasoning",
+        "difficulty": "Easy",
+        "title": "Explain the elimination process",
+        "text": "Show how each condition eliminates invalid seating arrangements. State whether the information produces one unique order or multiple valid orders.",
+    },
+    "A3-MAIN": {
+        "category": "Quantitative Aptitude",
+        "difficulty": "Medium",
+        "title": "Calculate total travel time and average speed",
+        "text": "A train travels 240 km. It covers the first half at 60 km/h and the second half at 80 km/h, with a 20-minute stop in between. Determine the total travel time and average speed.",
+    },
+    "A3-SUB1": {
+        "category": "Quantitative Aptitude",
+        "difficulty": "Medium",
+        "title": "Separate travel and stoppage time",
+        "text": "Calculate the moving time for each half separately, then explain how including the 20-minute stop changes the overall average speed.",
+    },
+}
+
+# Versioned hardcoded catalog used by the assessment and chat context.
+QUESTION_CONTEXT.update({
+    "C1-MAIN": {"category": "Coding & Programming", "difficulty": "Easy", "answer_mode": "code", "title": "Build a number classifier", "text": "Write a Java or Python program that reads a number and reports whether it is positive, negative, or zero."},
+    "C1-SUB1": {"category": "Coding & Programming", "difficulty": "Easy", "answer_mode": "code", "title": "Test and explain the classifier", "text": "Explain the condition order and provide one test input and expected output for positive, negative, and zero values."},
+    "L1-MAIN": {"category": "Technical Systems", "difficulty": "Easy", "answer_mode": "technical", "title": "Design an idempotent REST endpoint", "text": "Explain how you would design a payment or order endpoint so a client retry does not create a duplicate operation."},
+    "L1-SUB1": {"category": "Technical Systems", "difficulty": "Easy", "answer_mode": "technical", "title": "Diagnose a duplicate-request incident", "text": "A client timed out and retried a request, producing two records. Identify likely failure points and propose a safe fix."},
+    "A3-MAIN": {"category": "Technical Systems", "difficulty": "Medium", "answer_mode": "technical", "title": "Investigate a slow database query", "text": "A query scans millions of rows and times out. Describe how you would use indexes and an execution plan to find and fix the bottleneck."},
+    "A3-SUB1": {"category": "Technical Systems", "difficulty": "Medium", "answer_mode": "technical", "title": "Compare pagination strategies", "text": "Explain the trade-offs between offset pagination and cursor pagination for a large table, including consistency and performance."},
+})
+
 
 def calculate_nasa_tlx_score(
     mental_demand: float | int,
@@ -346,6 +405,50 @@ def upsert_tracking(
     storage.upsert(
         "tracking_data", list(unified), unified,
         conflict_fields,
+    )
+
+
+def merge_multimodal_second(
+    participant_id: str,
+    question_id: str,
+    task_number: int,
+    elapsed_second: int,
+    component: dict[str, Any],
+    component_kind: str,
+) -> None:
+    """Merge legacy camera/behavior submissions into the canonical second row."""
+    existing = next(
+        (
+            row for row in storage.list_records("tracking_data", 50_000)
+            if row.get("component_type") == "multimodal_tracking"
+            and row.get("record_kind") == "second"
+            and str(row.get("participant_id", "")) == participant_id
+            and str(row.get("question_id", "")) == question_id
+            and tracking_int(row.get("task_number")) == task_number
+            and tracking_int(row.get("elapsed_second")) == elapsed_second
+        ),
+        {},
+    )
+    identity = {
+        "participant_id": participant_id,
+        "question_id": question_id,
+        "task_number": task_number,
+        "elapsed_second": elapsed_second,
+        "camera_available": tracking_bool(existing.get("camera_available", False)),
+        "behavior_available": tracking_bool(existing.get("behavior_available", False)),
+    }
+    merged = {
+        key: value for key, value in existing.items()
+        if key not in {"id", "component_sequence", "component_type", "record_kind"}
+    }
+    merged.update(identity)
+    merged.update({key: value for key, value in component.items() if key not in {"participant_id", "question_id", "task_number", "elapsed_second"}})
+    merged[f"{component_kind}_available"] = True
+    upsert_tracking(
+        "multimodal_tracking",
+        "second",
+        merged,
+        conflict_fields=("component_type", "record_kind", "participant_id", "question_id", "task_number", "elapsed_second"),
     )
 
 
@@ -508,8 +611,11 @@ def build_question_tracking_summary(
 
     seconds_recorded = len(rows)
 
+    # Elapsed seconds are one-based and question-relative. Use the observed
+    # span so duplicate/retried rows cannot inflate the duration while gaps do
+    # not collapse the actual elapsed interval.
     duration_seconds = (
-        max(elapsed_seconds)
+        max(elapsed_seconds) - min(elapsed_seconds) + 1
         if elapsed_seconds
         else 0
     )
@@ -1409,6 +1515,8 @@ class ChatRequest(FlexibleModel):
     elapsed_second: int = Field(default=1, ge=1)
     message: str = Field(min_length=1, max_length=20_000)
     history: list[ChatMessage] = Field(default_factory=list, max_length=50)
+    programming_language: str = Field(default="", max_length=20)
+    code_draft: str = Field(default="", max_length=30_000)
 
 
 class AnswerSubmission(FlexibleModel):
@@ -1440,6 +1548,11 @@ class AssessmentStart(BaseModel):
     assessment_started_at: str
     camera_permission: str = Field(default="granted", max_length=30)
     calibration_status: str = Field(default="started", max_length=30)
+
+
+class GeneratedQuestionSet(BaseModel):
+    questions: list[dict[str, Any]] = Field(min_length=3, max_length=3)
+    generated_by: str = "Groq"
 
 
 class PerQuestionWorkloadRatingRequest(BaseModel):
@@ -1608,75 +1721,6 @@ class MouseCursorMeasurement(BaseModel):
     scroll_event_timestamps: list[Any] = Field(default_factory=list, max_length=1000)
     mouse_move_count: int = Field(default=0, ge=0)
     cursor_distance_px: int = Field(default=0, ge=0)
-
-
-class MonitoringHeartbeat(BaseModel):
-    participant_id: str = Field(min_length=1, max_length=100)
-    status: str = Field(default="active", pattern="^(active|completed|ended)$")
-    question_id: str = Field(default="", max_length=100)
-    question_number: int = Field(default=1, ge=1)
-    subquestion_number: int = Field(default=1, ge=1)
-    progress_percent: float = Field(default=0, ge=0, le=100)
-    question_started: bool = False
-    inactivity_seconds: int = Field(default=0, ge=0)
-    session_duration_seconds: int = Field(default=0, ge=0)
-    tab_switches: int = Field(default=0, ge=0)
-    vision_status: str = Field(default="", max_length=200)
-    fatigue: str = Field(default="unknown", max_length=20)
-    captured_at: str
-
-
-HOST_AGENT_INSTRUCTIONS = [
-    "Dispatch every participant heartbeat to all specialist agents.",
-    "Keep each specialist within its assigned monitoring responsibility.",
-    "Combine findings into an explainable participant status for the administrator.",
-    "Escalate warnings for human review; never make assessment or disciplinary decisions.",
-]
-
-SPECIALIST_AGENTS = {
-    "progress_agent": "Track current question, completion progress, and whether work has started.",
-    "activity_agent": "Detect inactivity and repeated tab switching without reading key values or answer text.",
-    "technical_agent": "Monitor camera, face telemetry, and connection-quality signals as technical conditions.",
-    "wellbeing_agent": "Report high fatigue signals as wellbeing observations requiring human review.",
-    "summary_agent": "Summarize the other agents' findings without scoring or judging answer quality.",
-}
-
-
-def run_specialist_agents(payload: MonitoringHeartbeat) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    alerts: list[dict[str, str]] = []
-    reports: list[dict[str, Any]] = []
-    progress_findings = [f"Progress is {payload.progress_percent:.1f}% at {payload.question_id or 'pre-test' }."]
-    if payload.status == "active" and not payload.question_started:
-        progress_findings.append("The current question has not been started yet.")
-    reports.append({"agent": "progress_agent", "status": "observing", "instruction": SPECIALIST_AGENTS["progress_agent"], "findings": progress_findings})
-
-    activity_findings: list[str] = []
-    if payload.status == "active" and payload.inactivity_seconds >= 60:
-        message = f"No interaction for {payload.inactivity_seconds} seconds."
-        alerts.append({"level": "warning", "code": "inactive", "agent": "activity_agent", "message": message})
-        activity_findings.append(message)
-    if payload.tab_switches >= 3:
-        message = f"Tab switched {payload.tab_switches} times; human review recommended."
-        alerts.append({"level": "warning", "code": "tab_switches", "agent": "activity_agent", "message": message})
-        activity_findings.append(message)
-    reports.append({"agent": "activity_agent", "status": "attention" if activity_findings else "clear", "instruction": SPECIALIST_AGENTS["activity_agent"], "findings": activity_findings or ["No activity alert."]})
-
-    vision = payload.vision_status.lower()
-    technical_findings: list[str] = []
-    if any(term in vision for term in ("unavailable", "no face", "requires https", "paused")):
-        message = "Camera/face telemetry is unavailable; check technical conditions."
-        alerts.append({"level": "info", "code": "vision_unavailable", "agent": "technical_agent", "message": message})
-        technical_findings.append(message)
-    reports.append({"agent": "technical_agent", "status": "attention" if technical_findings else "clear", "instruction": SPECIALIST_AGENTS["technical_agent"], "findings": technical_findings or ["Vision telemetry has no technical alert."]})
-
-    wellbeing_findings: list[str] = []
-    if payload.fatigue.lower() == "high":
-        message = "High fatigue signal detected; human wellbeing check recommended."
-        alerts.append({"level": "warning", "code": "high_fatigue", "agent": "wellbeing_agent", "message": message})
-        wellbeing_findings.append(message)
-    reports.append({"agent": "wellbeing_agent", "status": "attention" if wellbeing_findings else "clear", "instruction": SPECIALIST_AGENTS["wellbeing_agent"], "findings": wellbeing_findings or ["No wellbeing alert."]})
-    reports.append({"agent": "summary_agent", "status": "attention" if alerts else "clear", "instruction": SPECIALIST_AGENTS["summary_agent"], "findings": [f"{len(alerts)} specialist alert(s) require human review." if alerts else "All specialist agents report normal monitoring conditions."]})
-    return reports, alerts
 
 
 class RoleLogin(BaseModel):
@@ -1900,6 +1944,100 @@ def request_llm(provider: str, messages: list[dict[str, str]]) -> tuple[str, str
     raise HTTPException(status_code=400, detail="Provider must be ChatGPT, Ollama, or Groq.")
 
 
+QUESTION_GENERATION_SPECS = (
+    ("C1", "Coding & Programming", "Easy"),
+    ("L1", "Logical Reasoning", "Easy"),
+    ("A3", "Quantitative Aptitude", "Medium"),
+)
+
+
+def _parse_json_object(content: str) -> dict[str, Any]:
+    cleaned = str(content or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE | re.DOTALL).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=502, detail="Groq returned invalid question JSON.") from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(status_code=502, detail="Groq returned an invalid question object.")
+    return parsed
+
+
+def _normalize_generated_questions(content: str) -> list[dict[str, Any]]:
+    payload = _parse_json_object(content)
+    raw_questions = payload.get("questions")
+    if not isinstance(raw_questions, list) or len(raw_questions) != len(QUESTION_GENERATION_SPECS):
+        raise HTTPException(status_code=502, detail="Groq must return exactly three assessment questions.")
+
+    normalized: list[dict[str, Any]] = []
+    for index, (topic_id, category, default_difficulty) in enumerate(QUESTION_GENERATION_SPECS):
+        raw_question = raw_questions[index]
+        if not isinstance(raw_question, dict):
+            raise HTTPException(status_code=502, detail="Groq returned an invalid assessment question.")
+        topic = str(raw_question.get("topic") or "").strip()
+        raw_subquestions = raw_question.get("subquestions")
+        if not topic or len(topic) > 160 or not isinstance(raw_subquestions, list) or len(raw_subquestions) != 2:
+            raise HTTPException(status_code=502, detail="Each Groq question needs a topic and two subquestions.")
+
+        subquestions: list[dict[str, str]] = []
+        for sub_index, raw_subquestion in enumerate(raw_subquestions):
+            if not isinstance(raw_subquestion, dict):
+                raise HTTPException(status_code=502, detail="Groq returned an invalid subquestion.")
+            title = str(raw_subquestion.get("title") or "").strip()
+            text = str(raw_subquestion.get("text") or "").strip()
+            if not title or not text or len(title) > 180 or len(text) > 1200:
+                raise HTTPException(status_code=502, detail="Groq returned incomplete assessment text.")
+            subquestions.append({
+                "id": f"{topic_id}-{'MAIN' if sub_index == 0 else 'SUB1'}",
+                "difficulty": default_difficulty,
+                "expectedTime": "7–10 minutes" if default_difficulty == "Medium" else "3–5 minutes",
+                "title": title,
+                "text": text,
+            })
+
+        normalized.append({
+            "id": topic_id,
+            "topic": topic,
+            "category": category,
+            "subquestions": subquestions,
+        })
+    return normalized
+
+
+def generate_groq_questions(participant: Participant) -> list[dict[str, Any]]:
+    system_message = (
+        "You generate assessment questions, not answers. Return only valid JSON with a top-level questions array "
+        "containing exactly three objects in this order: coding and programming, logical reasoning, quantitative "
+        "aptitude. Each object must have topic and exactly two subquestions. Each subquestion must have title and "
+        "text. Make the main question solvable without external sources and make the second question a related "
+        "reasoning, testing, or explanation task. Do not include solutions, answer keys, code, markdown, or extra keys."
+    )
+    user_message = (
+        f"Create a balanced assessment for participant profile: age group={participant.age_group}; "
+        f"domain={participant.domain}; AI familiarity={participant.ai_familiarity}. "
+        "Use clear, unambiguous wording and ensure the two subquestions in each topic are related but distinct."
+    )
+    try:
+        completion = groq_client().chat.completions.create(
+            model=GROQ_MODEL,
+            messages=[
+                {"role": "system", "content": system_message},
+                {"role": "user", "content": user_message},
+            ],
+            temperature=0.2,
+            max_tokens=2400,
+            response_format={"type": "json_object"},
+        )
+        content = completion.choices[0].message.content or ""
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Groq question generation failed")
+        raise HTTPException(status_code=502, detail="Groq could not generate the assessment questions.") from exc
+    return _normalize_generated_questions(content)
+
+
 def authenticate_role(payload: RoleLogin, role: str) -> dict[str, Any]:
     if role == "admin":
         expected_username = ADMIN_USERNAME
@@ -2012,6 +2150,78 @@ def authenticated_participant(
     return participant_id
 
 
+def _latest_assessment_started_at(participant_id: str) -> str | None:
+    records = [
+        row for row in storage.list_records("assessment_starts", 50_000)
+        if str(row.get("participant_id", "")) == participant_id
+    ]
+    if not records:
+        return None
+    return str(records[0].get("assessment_started_at") or "") or None
+
+
+def _validate_question_identity(question_id: str, task_number: int) -> None:
+    expected_task = QUESTION_TASK_MAP.get(question_id)
+    if expected_task is None or expected_task != task_number:
+        raise HTTPException(status_code=422, detail="Unknown question or task mapping")
+
+
+def _question_context(question_id: str, participant_id: str | None = None) -> dict[str, str]:
+    if participant_id:
+        session = SESSION_STATE.get(participant_id, {})
+        generated_questions = session.get("generated_questions", [])
+        if not generated_questions:
+            generated_records = [
+                row for row in storage.list_records("assessment_questions", 1000)
+                if str(row.get("participant_id", "")) == participant_id
+            ]
+            if generated_records:
+                try:
+                    generated_questions = json.loads(str(generated_records[0].get("questions_json") or "[]"))
+                except json.JSONDecodeError:
+                    generated_questions = []
+        for question in generated_questions:
+            for subquestion in question.get("subquestions", []):
+                if subquestion.get("id") == question_id:
+                    return {
+                        "category": str(question.get("category") or "").strip(),
+                        "difficulty": str(subquestion.get("difficulty") or question.get("difficulty") or "Easy").strip(),
+                        "answer_mode": str(
+                            subquestion.get("answer_mode")
+                            or question.get("answer_mode")
+                            or ("code" if "coding" in str(question.get("category") or "").lower() else "technical")
+                        ).strip(),
+                        "title": str(subquestion.get("title") or "").strip(),
+                        "text": str(subquestion.get("text") or "").strip(),
+                    }
+    context = QUESTION_CONTEXT.get(question_id)
+    if context is None:
+        raise HTTPException(status_code=422, detail="Unknown assessment question")
+    return context
+
+
+def _question_was_started(participant_id: str, question_id: str) -> bool:
+    return any(
+        str(row.get("participant_id", "")) == participant_id
+        and str(row.get("question_id", "")) == question_id
+        for row in storage.list_records("question_starts", 50_000)
+    )
+
+
+def _require_started_question(participant_id: str, question_id: str, task_number: int) -> None:
+    _validate_question_identity(question_id, task_number)
+    if not _question_was_started(participant_id, question_id):
+        raise HTTPException(status_code=409, detail="Question must be started before recording data")
+
+
+def _require_tracking_question(participant_id: str, question_id: str, task_number: int) -> None:
+    """Reject stale tracking after an assessment has begun; preserve legacy calibration calls."""
+    with SESSION_LOCK:
+        assessment_started = bool(SESSION_STATE.get(participant_id, {}).get("assessment_started_at"))
+    if assessment_started:
+        _require_started_question(participant_id, question_id, task_number)
+
+
 def active_participant(
     participant_id: str = Depends(authenticated_participant),
 ) -> str:
@@ -2028,10 +2238,26 @@ def active_participant(
             session = {
                 "started_at": "",
                 "status": "completed" if completed else "active",
+                "assessment_started_at": _latest_assessment_started_at(participant_id),
             }
             SESSION_STATE[participant_id] = session
+        assessment_started_at = session.get("assessment_started_at")
+        if session.get("status") == "active" and assessment_started_at:
+            try:
+                started = datetime.fromisoformat(str(assessment_started_at).replace("Z", "+00:00"))
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if datetime.now(timezone.utc) >= started + timedelta(seconds=ASSESSMENT_LIMIT_SECONDS):
+                    session["status"] = "expired"
+            except (TypeError, ValueError):
+                session["status"] = "expired"
         if session.get("status") != "active":
-            raise HTTPException(status_code=409, detail="Participant session has ended")
+            detail = (
+                "Participant session has ended"
+                if session.get("status") == "completed"
+                else "Participant assessment session is no longer active"
+            )
+            raise HTTPException(status_code=409, detail=detail)
     return participant_id
 
 
@@ -2129,6 +2355,13 @@ def health() -> dict[str, Any]:
         database_connected = False
     return {
         "status": "ok" if database_connected else "degraded",
+        "cognitive_load_formula": {
+            "formula_version": "V1.0",
+            "normalization_version": str((NORMALIZATION_PROFILE or {}).get("version", "missing")),
+            "ready": NORMALIZATION_PROFILE is not None,
+            "weights": {"eye": 0.25, "facial": 0.10, "keyboard": 0.15, "mouse": 0.10, "ai_interaction": 0.15, "nasa": 0.25},
+            "description": "CL = 100 * (0.25E + 0.10F + 0.15K + 0.10M + 0.15A + 0.25N); score is valid only when the normalization profile and required components are available.",
+        },
         "llm_providers": {
             "chatgpt_configured": bool(OPENAI_API_KEY),
             "ollama_configured": bool(OLLAMA_BASE_URL and OLLAMA_MODEL),
@@ -2203,6 +2436,11 @@ def start_assessment(
 ) -> dict[str, Any]:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested assessment")
+    with SESSION_LOCK:
+        existing_session = SESSION_STATE.get(authenticated_id, {})
+        if existing_session.get("assessment_started_at"):
+            raise HTTPException(status_code=409, detail="Assessment has already started")
+    server_assessment_started_at = utc_now()
     storage.append(
         "assessment_starts.csv",
         [
@@ -2212,9 +2450,41 @@ def start_assessment(
             "calibration_status",
             "received_at",
         ],
-        {**payload.model_dump(), "received_at": utc_now()},
+        {
+            **payload.model_dump(),
+            "assessment_started_at": server_assessment_started_at,
+            "received_at": server_assessment_started_at,
+        },
     )
-    return {"success": True, "assessment_started_at": payload.assessment_started_at}
+    with SESSION_LOCK:
+        session = SESSION_STATE.setdefault(authenticated_id, {"started_at": "", "status": "active"})
+        session["assessment_started_at"] = server_assessment_started_at
+    return {"success": True, "assessment_started_at": server_assessment_started_at}
+
+
+@app.post("/api/questions/generate", response_model=GeneratedQuestionSet)
+def generate_questions(
+    payload: Participant,
+    authenticated_id: str = Depends(active_participant),
+) -> dict[str, Any]:
+    if payload.participant_id != authenticated_id:
+        raise HTTPException(status_code=403, detail="Participant token does not match question generation request")
+    questions = generate_groq_questions(payload)
+    generated_at = utc_now()
+    storage.append(
+        "assessment_questions.csv",
+        ["participant_id", "questions_json", "generated_by", "generated_at"],
+        {
+            "participant_id": authenticated_id,
+            "questions_json": questions,
+            "generated_by": "Groq",
+            "generated_at": generated_at,
+        },
+    )
+    with SESSION_LOCK:
+        session = SESSION_STATE.setdefault(authenticated_id, {"started_at": "", "status": "active"})
+        session["generated_questions"] = questions
+    return {"questions": questions, "generated_by": "Groq"}
 
 
 @app.post("/api/questions/start")
@@ -2224,6 +2494,11 @@ def start_question(
 ) -> dict[str, Any]:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested question")
+    with SESSION_LOCK:
+        session = SESSION_STATE.get(authenticated_id, {})
+        if not session.get("assessment_started_at"):
+            raise HTTPException(status_code=409, detail="Assessment must be started before a question")
+    _validate_question_identity(payload.question_id, payload.question_number)
     storage.append(
         "question_starts.csv",
         [
@@ -2252,6 +2527,8 @@ def analyze_eye_tracking(
     """Persist pupil and eye metrics."""
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested record")
+    if payload.question_id:
+        _require_tracking_question(authenticated_id, payload.question_id, payload.task_number)
     try:
         metrics = eye_tracking_analyzer.analyze_eye_frame(
             payload.participant_id, payload.image, payload.calibration_point,
@@ -2301,6 +2578,7 @@ def analyze_facial_expression(
             status_code=403,
             detail="Participant token does not match the requested record",
         )
+    _require_tracking_question(authenticated_id, payload.question_id, payload.task_number)
 
     try:
         result = facial_expression_service.process_frame(
@@ -2390,6 +2668,7 @@ def save_camera_second_summary(
             status_code=403,
             detail="Participant token does not match the requested record",
         )
+    _require_tracking_question(authenticated_id, payload.question_id, payload.task_number)
 
     record = {
         **payload.model_dump(),
@@ -2400,6 +2679,14 @@ def save_camera_second_summary(
         "camera_tracking",
         "second",
         record,
+    )
+    merge_multimodal_second(
+        payload.participant_id,
+        payload.question_id,
+        payload.task_number,
+        payload.elapsed_second,
+        payload.model_dump(),
+        "camera",
     )
 
     return {
@@ -2423,6 +2710,7 @@ def save_behavior_second_summary(
             status_code=403,
             detail="Participant token does not match the requested record",
         )
+    _require_tracking_question(authenticated_id, payload.question_id, payload.task_number)
 
     record = {
         **payload.model_dump(),
@@ -2433,6 +2721,14 @@ def save_behavior_second_summary(
         "behavior_tracking",
         "second",
         record,
+    )
+    merge_multimodal_second(
+        payload.participant_id,
+        payload.question_id,
+        payload.task_number,
+        payload.elapsed_second,
+        payload.model_dump(),
+        "behavior",
     )
 
     return {
@@ -2455,6 +2751,7 @@ def save_multimodal_second_summary(
             status_code=403,
             detail="Participant token does not match the requested record",
         )
+    _require_tracking_question(authenticated_id, payload.question_id, payload.task_number)
 
     if payload.camera is None and payload.behavior is None:
         raise HTTPException(
@@ -2488,48 +2785,27 @@ def save_multimodal_second_summary(
                 detail="Behavior summary does not match the multimodal second key",
             )
 
-    record: dict[str, Any] = {
-        "participant_id": payload.participant_id,
-        "question_id": payload.question_id,
-        "task_number": payload.task_number,
-        "elapsed_second": payload.elapsed_second,
-        "camera_available": payload.camera is not None,
-        "behavior_available": payload.behavior is not None,
-    }
-
+    # Each modality may arrive at a different time. Merge each supplied
+    # component into the same canonical row so a late component cannot erase
+    # the component that arrived first.
     if payload.camera is not None:
-        for key, value in payload.camera.model_dump().items():
-            if key not in {
-                "participant_id",
-                "question_id",
-                "task_number",
-                "elapsed_second",
-            }:
-                record[key] = value
-
+        merge_multimodal_second(
+            payload.participant_id,
+            payload.question_id,
+            payload.task_number,
+            payload.elapsed_second,
+            payload.camera.model_dump(),
+            "camera",
+        )
     if payload.behavior is not None:
-        for key, value in payload.behavior.model_dump().items():
-            if key not in {
-                "participant_id",
-                "question_id",
-                "task_number",
-                "elapsed_second",
-            }:
-                record[key] = value
-
-    upsert_tracking(
-        "multimodal_tracking",
-        "second",
-        record,
-        conflict_fields=(
-            "component_type",
-            "record_kind",
-            "participant_id",
-            "question_id",
-            "task_number",
-            "elapsed_second",
-        ),
-    )
+        merge_multimodal_second(
+            payload.participant_id,
+            payload.question_id,
+            payload.task_number,
+            payload.elapsed_second,
+            payload.behavior.model_dump(),
+            "behavior",
+        )
 
     return {
         "success": True,
@@ -2548,6 +2824,7 @@ def save_keyboard_measurement(
 ) -> dict[str, Any]:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested record")
+    _require_tracking_question(authenticated_id, payload.question_id, 1)
     record = payload.model_dump()
     # Remove the legacy high-volume cursor coordinate payload even if an old
     # browser sends it as an extra field.
@@ -2570,6 +2847,7 @@ def save_mouse_cursor_measurement(
 ) -> dict[str, Any]:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested record")
+    _require_tracking_question(authenticated_id, payload.question_id, 1)
     record = payload.model_dump()
     upsert_tracking(
         "mouse_tracking", "summary",
@@ -2582,35 +2860,9 @@ def save_mouse_cursor_measurement(
     }
 
 
-@app.put("/api/monitoring/heartbeat")
-def monitoring_heartbeat(
-    payload: MonitoringHeartbeat,
-    authenticated_id: str = Depends(active_participant),
-) -> dict[str, Any]:
-    if payload.participant_id != authenticated_id:
-        raise HTTPException(status_code=403, detail="Participant token does not match the requested heartbeat")
-    agent_reports, alerts = run_specialist_agents(payload)
-    watcher_state = "completed" if payload.status != "active" else "attention" if alerts else "watching"
-    record = {
-        **payload.model_dump(),
-        "watcher_state": watcher_state,
-        "alerts": alerts,
-        "agent_reports": agent_reports,
-        "updated_at": utc_now(),
-    }
-    storage.upsert(
-        "participant_monitoring",
-        list(record),
-        record,
-        ("participant_id",),
-    )
-    return {"success": True, "host_agent": "orchestrating", "watcher_state": watcher_state, "alerts": alerts, "agent_reports": agent_reports}
-
-
 @app.get("/api/dashboard/overview")
 def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any]:
     participants = storage.list_records("participants", 2000)
-    monitoring = storage.list_records("participant_monitoring", 2000)
     answers = storage.list_records("answers", 5000)
     sessions = storage.list_records("sessions", 5000)
     chats = storage.list_records("chat_logs", 5000)
@@ -2649,32 +2901,6 @@ def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any
         llm = str(answer.get("llm", "Unknown") or "Unknown")
         llm_usage[llm] = llm_usage.get(llm, 0) + 1
 
-    live = []
-    for row in monitoring:
-        participant_id = str(row.get("participant_id", ""))
-        profile = participant_map.get(participant_id, {})
-        alerts = row.get("alerts", "[]")
-        if isinstance(alerts, str):
-            try:
-                alerts = json.loads(alerts)
-            except ValueError:
-                alerts = []
-        agent_reports = row.get("agent_reports", "[]")
-        if isinstance(agent_reports, str):
-            try:
-                agent_reports = json.loads(agent_reports)
-            except ValueError:
-                agent_reports = []
-        live.append({
-            **row,
-            "full_name": profile.get("full_name", "Unknown participant"),
-            "domain": profile.get("domain", ""),
-            "session_started_at": profile.get("received_at", row.get("captured_at", row.get("updated_at", ""))),
-            "answers_submitted": answer_counts.get(participant_id, 0),
-            "alerts": alerts,
-            "agent_reports": agent_reports,
-        })
-    monitoring_by_participant = {str(row.get("participant_id", "")): row for row in monitoring}
     completed_session_by_participant: dict[str, dict[str, Any]] = {}
     for session in sessions:
         if session.get("event") == "completed":
@@ -2688,26 +2914,29 @@ def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any
         except (TypeError, ValueError):
             return 0
 
+    live = []
+    for participant in participants:
+        participant_id = str(participant.get("participant_id", ""))
+        completed_session = completed_session_by_participant.get(participant_id, {})
+        live.append({
+            "participant_id": participant_id,
+            "full_name": participant.get("full_name", "Unknown participant"),
+            "domain": participant.get("domain", ""),
+            "status": "completed" if completed_session else "not started",
+            "progress_percent": 100.0 if completed_session else 0.0,
+            "answers_submitted": answer_counts.get(participant_id, 0),
+            "alerts": [],
+            "agent_reports": [],
+        })
+
     stored_results = []
     for participant in participants:
         participant_id = str(participant.get("participant_id", ""))
         count = answer_counts.get(participant_id, 0)
-        monitoring_record = monitoring_by_participant.get(participant_id, {})
         completed_session = completed_session_by_participant.get(participant_id, {})
-        session_start = (
-            completed_session.get("session_started_at")
-            or monitoring_record.get("session_started_at")
-            or participant.get("received_at", "")
-        )
-        session_end = completed_session.get("session_ended_at") or monitoring_record.get("updated_at", "")
-        monitoring_status = str(monitoring_record.get("status", "") or "").lower()
-        session_status = (
-            "ended"
-            if completed_session or monitoring_status in {"completed", "ended"}
-            else "online"
-            if monitoring_status == "active"
-            else "not started"
-        )
+        session_start = completed_session.get("session_started_at") or participant.get("received_at", "")
+        session_end = completed_session.get("session_ended_at", "")
+        session_status = "ended" if completed_session else "not started"
         stored_duration = completed_session.get("duration_seconds")
         time_spent_seconds = (
             int(stored_duration)
@@ -2723,10 +2952,7 @@ def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any
             "domain": participant.get("domain", ""),
             "ai_familiarity": participant.get("ai_familiarity", ""),
             "session_status": session_status,
-            # A durable completed session is the source of truth for progress.
-            # This keeps Admin/Dashboard at 100% even if the final heartbeat
-            # arrives late or is interrupted after the completion save.
-            "progress_percent": 100.0 if completed_session else monitoring_record.get("progress_percent", 0),
+            "progress_percent": 100.0 if completed_session else 0.0,
             "answers_submitted": count,
             "time_spent_seconds": time_spent_seconds,
             "time_spent_minutes": round(time_spent_seconds / 60, 1),
@@ -2734,16 +2960,9 @@ def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any
     return {
         "success": True,
         "role": role,
-        "host_agent": {
-            "name": "CogniTrack Host Agent",
-            "status": "orchestrating",
-            "instructions": HOST_AGENT_INSTRUCTIONS,
-            "specialist_agents": [{"name": name, "instruction": instruction} for name, instruction in SPECIALIST_AGENTS.items()],
-        },
+        "tracking_scope": ["eye", "facial", "mouse", "keyboard", "prompting"],
         "summary": {
             "total_participants": len(participants),
-            "active_participants": sum(item.get("status") == "active" for item in live),
-            "participants_needing_attention": sum(item.get("watcher_state") == "attention" for item in live),
             "answers_submitted": len(answers),
             "sessions_recorded": len(sessions),
             "completed_sessions": len(completed_session_by_participant),
@@ -2762,7 +2981,6 @@ def dashboard_overview(role: str = Depends(authenticated_role)) -> dict[str, Any
                 "status": item.get("status", ""),
                 "progress_percent": item.get("progress_percent", 0),
                 "session_duration_seconds": item.get("session_duration_seconds", 0),
-                "watcher_state": item.get("watcher_state", "watching"),
             }
             for item in live
         ],
@@ -3449,6 +3667,10 @@ def chat_stream(
 ) -> StreamingResponse:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the requested chat")
+    _validate_question_identity(payload.question_id, payload.question_number)
+    context = _question_context(payload.question_id)
+    if not _question_was_started(authenticated_id, payload.question_id):
+        raise HTTPException(status_code=409, detail="Question must be started before requesting guidance")
     request_time = utc_now()
     prompt_id = f"PROMPT-{uuid.uuid4().hex}"
     prompt_sentiment = analyze_prompt_sentiment(payload.message)
@@ -3475,8 +3697,27 @@ def chat_stream(
     messages = [{
         "role": "system",
         "content": (
-            "You are an assessment tutor. Help the participant understand and solve the current task clearly. "
-            "Do not fabricate facts. Keep the response structured and concise."
+            "You are a Socratic assessment tutor. The following task context is authoritative and must be used; "
+            "do not substitute another task, search result, or remembered example. Give the participant a solution "
+            "path: clarify the goal, list reasoning steps, identify relevant conditions, and ask a guiding question "
+            "when useful. Do not switch to another task when the participant says 'this' or 'the tool'; explicitly "
+            "refer to the current task context. Do not provide a final answer or completed code unless the participant "
+            "explicitly requests code or asks to verify an attempt. For a code request, use exactly these sections: "
+            "### Approach, ### Code, ### Test, and ### Checkpoint, with one fenced code block. For other requests, "
+            "use exactly: ### Approach, ### Steps, and ### Checkpoint. Use numbered steps, keep each step short, "
+            "and do not show raw JSON or meta-commentary. Keep the response concise and grounded in this task.\n\n"
+            f"Current task: {context['title']}\n"
+            f"Category: {context['category']}\n"
+            f"Difficulty: {context['difficulty']}\n"
+             f"Response mode: {context.get('answer_mode', 'technical')}\n"
+             f"Selected programming language: {payload.programming_language.strip().lower() or 'not applicable'}\n"
+             "Language rules: when the response mode is code, use the selected language. "
+             "For Java, the runnable source must contain exactly `public class Main`; do not emit "
+             "a different public class name. For Python, emit valid Python only. If the participant "
+             "says 'help me' or 'this' without naming a language, resolve it using the selected language "
+             "and the authoritative task above.\n"
+             f"Current code draft (may be empty):\n{payload.code_draft or '[none]'}\n"
+             f"Task text: {context['text']}"
         ),
     }]
     for item in payload.history[-12:]:
@@ -3488,7 +3729,9 @@ def chat_stream(
     def event_stream():
         answer_parts: list[str] = []
         try:
-            use_web_search = payload.provider.strip().lower() != "ollama"
+            # This assessment is self-contained; never search the raw chat
+            # message because unrelated results can replace the visible task.
+            use_web_search = False
             results: list[dict[str, str]] = []
             if use_web_search:
                 yield json.dumps({"type": "status", "message": "Searching the web…"}) + "\n"
@@ -3542,6 +3785,14 @@ async def compiler_json_request(request: urllib.request.Request | str) -> dict[s
     return await asyncio.to_thread(read_response)
 
 
+def normalize_java_source(source_code: str) -> str:
+    """Make Java submitted to the fixed Main.java runner compile reliably."""
+    match = re.search(r"\bpublic\s+class\s+([A-Za-z_$][\w$]*)\b", source_code)
+    if not match or match.group(1) == "Main":
+        return source_code
+    return re.sub(rf"\b{re.escape(match.group(1))}\b", "Main", source_code)
+
+
 @app.post("/api/code/run")
 async def run_code(
     payload: CodeRunRequest,
@@ -3556,8 +3807,9 @@ async def run_code(
     if not PAIZA_API_BASE_URL:
         raise HTTPException(status_code=503, detail="The online compiler is not configured.")
 
+    source_code = normalize_java_source(payload.source_code) if language == "java" else payload.source_code
     request_body = {
-        "source_code": payload.source_code,
+        "source_code": source_code,
         "language": compiler_language,
         "input": payload.stdin,
         "api_key": "guest",
@@ -3597,10 +3849,14 @@ async def run_code(
     finally:
         COMPILER_SEMAPHORE.release()
 
+    compile_output = f"{result.get('build_stdout', '')}{result.get('build_stderr', '')}"[:20_000]
+    output = f"{result.get('stdout', '')}{result.get('stderr', '')}"[:20_000]
+    failed = bool(re.search(r"\berror\s*:", compile_output, re.IGNORECASE)) or result.get("exit_code") not in (None, 0, "0")
     return {
-        "success": True,
-        "compile_output": f"{result.get('build_stdout', '')}{result.get('build_stderr', '')}"[:20_000],
-        "output": f"{result.get('stdout', '')}{result.get('stderr', '')}"[:20_000],
+        "success": not failed,
+        "source_code_used": source_code,
+        "compile_output": compile_output,
+        "output": output,
         "exit_code": result.get("exit_code"),
         "signal": None,
     }
@@ -3613,6 +3869,16 @@ def submit_answer(
 ) -> dict[str, Any]:
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match the submitted answer")
+    _require_started_question(authenticated_id, payload.question_id, payload.question_number)
+    duplicate = any(
+        str(row.get("participant_id", "")) == authenticated_id
+        and str(row.get("question_id", "")) == payload.question_id
+        and tracking_int(row.get("subquestion_number"), 1) == payload.subquestion_number
+        and tracking_int(row.get("trial_number"), 1) == payload.trial_number
+        for row in storage.list_records("answers", 100_000)
+    )
+    if duplicate:
+        return {"success": True, "question_id": payload.question_id, "duplicate": True, "facial_events_saved": 0, "question_tracking_saved": True}
     storage.append(
         "answers.csv",
         [
@@ -3700,6 +3966,7 @@ def submit_question_workload_rating(
     """Store per-question NASA-TLX workload ratings (1-10) and update Question-Level Features summary."""
     if payload.participant_id != authenticated_id:
         raise HTTPException(status_code=403, detail="Participant token does not match requested rating")
+    _require_started_question(authenticated_id, payload.question_id, payload.task_number)
 
     try:
         nasa_tlx_score = calculate_nasa_tlx_score(
@@ -3789,6 +4056,51 @@ def submit_question_workload_rating(
     return res
 
 
+def persist_completion_answers(participant_id: str, answers: list[dict[str, Any]]) -> int:
+    """Durably persist answers included in a completion retry without duplicates."""
+    existing = storage.list_records("answers", 100_000)
+    saved = 0
+    fields = [
+        "participant_id", "topic_id", "question_id", "question_number",
+        "subquestion_number", "question_part", "llm", "trial_number",
+        "answer", "paas_rating", "started_at", "submitted_at",
+        "duration_seconds", "chat_history", "interaction_summary", "received_at",
+    ]
+    for answer in answers:
+        if not isinstance(answer, dict):
+            continue
+        question_id = str(answer.get("question_id") or "")
+        task_number = tracking_int(answer.get("question_number"), 0)
+        if question_id not in QUESTION_TASK_MAP or QUESTION_TASK_MAP[question_id] != task_number:
+            continue
+        if not _question_was_started(participant_id, question_id):
+            continue
+        key = (
+            participant_id,
+            question_id,
+            tracking_int(answer.get("subquestion_number"), 1),
+            tracking_int(answer.get("trial_number"), 1),
+        )
+        duplicate = any(
+            (
+                str(row.get("participant_id", "")),
+                str(row.get("question_id", "")),
+                tracking_int(row.get("subquestion_number"), 1),
+                tracking_int(row.get("trial_number"), 1),
+            ) == key
+            for row in existing
+        )
+        if duplicate:
+            continue
+        record = {field: answer.get(field, "") for field in fields}
+        record["participant_id"] = participant_id
+        record["received_at"] = utc_now()
+        storage.append("answers.csv", fields, record)
+        existing.append(record)
+        saved += 1
+    return saved
+
+
 
 @app.post("/api/sessions/complete")
 def complete_session(
@@ -3856,6 +4168,7 @@ def complete_session(
         )
     except ValueError:
         duration_seconds = 0
+    persist_completion_answers(authenticated_id, payload.answers)
     persist_question_tracking_summaries(authenticated_id)
     storage.append(
         "sessions.csv",
@@ -3882,33 +4195,6 @@ def complete_session(
             "received_at": utc_now(),
         },
     )
-    if not payload.ended_early:
-        final_question_id = "completed"
-        completion_heartbeat = MonitoringHeartbeat(
-            participant_id=authenticated_id,
-            status="completed",
-            question_id=final_question_id,
-            question_number=3,
-            subquestion_number=2,
-            progress_percent=100,
-            question_started=False,
-            session_duration_seconds=duration_seconds,
-            captured_at=payload.session_ended_at,
-        )
-        agent_reports, alerts = run_specialist_agents(completion_heartbeat)
-        monitoring_record = {
-            **completion_heartbeat.model_dump(),
-            "watcher_state": "completed",
-            "alerts": alerts,
-            "agent_reports": agent_reports,
-            "updated_at": utc_now(),
-        }
-        storage.upsert(
-            "participant_monitoring",
-            list(monitoring_record),
-            monitoring_record,
-            ("participant_id",),
-        )
     facial_session_result = None
     try:
         facial_session_result = facial_expression_service.forget_participant(

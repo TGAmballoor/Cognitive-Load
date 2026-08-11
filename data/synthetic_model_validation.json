@@ -1,0 +1,21 @@
+{
+  "dataset": "synthetic_cognitive_load_500.csv",
+  "rows": 500,
+  "train_rows": 400,
+  "holdout_rows": 100,
+  "seed": 20260812,
+  "formula_version": "V1.0",
+  "normalization_version": "V1.0-synthetic-20260812",
+  "formula_ready_rows": 500,
+  "holdout_metrics_against_synthetic_reference": {
+    "mae": 5.9747,
+    "rmse": 6.8364,
+    "pearson_r": 0.9854
+  },
+  "limitations": [
+    "All observations are synthetic and generated from assumptions, not human labels.",
+    "Metrics measure internal recovery of the generator's reference signal, not clinical or psychological validity.",
+    "Replace the profile and validate against real labelled sessions before production decisions."
+  ],
+  "generated_at": "2026-08-12T00:00:00+00:00"
+}

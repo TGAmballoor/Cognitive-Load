@@ -1,6 +1,6 @@
 // Frontend and API are served by the same FastAPI application.
 const API_BASE_URL = '/api';
-const questions = [
+let questions = [
   {
     id: 'C1',
     topic: 'Positive, Negative, or Zero',
@@ -29,6 +29,33 @@ const questions = [
     ]
   }
 ];
+// Hardcoded assessment catalog. Each task explicitly declares the response
+// mode so the workspace cannot show a compiler for a conceptual task.
+questions = [
+  {
+    id: 'C1', topic: 'Number Validation', category: 'Coding & Programming',
+    subquestions: [
+      { id: 'C1-MAIN', answerMode: 'code', difficulty: 'Easy', expectedTime: '3-5 minutes', title: 'Build a number classifier', text: 'Write a Java or Python program that reads a number and reports whether it is positive, negative, or zero.' },
+      { id: 'C1-SUB1', answerMode: 'code', difficulty: 'Easy', expectedTime: '3-5 minutes', title: 'Test and explain the classifier', text: 'Explain the condition order and provide one test input and expected output for positive, negative, and zero values.' }
+    ]
+  },
+  {
+    id: 'L1', topic: 'HTTP API Reliability', category: 'Technical Systems',
+    subquestions: [
+      { id: 'L1-MAIN', answerMode: 'technical', difficulty: 'Easy', expectedTime: '3-5 minutes', title: 'Design an idempotent REST endpoint', text: 'Explain how you would design a payment or order endpoint so a client retry does not create a duplicate operation.' },
+      { id: 'L1-SUB1', answerMode: 'technical', difficulty: 'Easy', expectedTime: '3-5 minutes', title: 'Diagnose a duplicate-request incident', text: 'A client timed out and retried a request, producing two records. Identify the likely failure points and propose a safe fix.' }
+    ]
+  },
+  {
+    id: 'A3', topic: 'Database Query Performance', category: 'Technical Systems',
+    subquestions: [
+      { id: 'A3-MAIN', answerMode: 'technical', difficulty: 'Medium', expectedTime: '7-10 minutes', title: 'Investigate a slow database query', text: 'A query scans millions of rows and times out. Describe how you would use indexes and an execution plan to find and fix the bottleneck.' },
+      { id: 'A3-SUB1', answerMode: 'technical', difficulty: 'Medium', expectedTime: '7-10 minutes', title: 'Compare pagination strategies', text: 'Explain the trade-offs between offset pagination and cursor pagination for a large table, including consistency and performance.' }
+    ]
+  }
+];
+const DEFAULT_QUESTIONS = questions;
+const QUESTION_CATALOG_VERSION = 'technical-v2';
 
 const NASA_TLX_DIMENSIONS = [
   { key: 'mental_demand', label: 'Mental demand', help: 'How much thinking, deciding, or calculating was required?' },
@@ -71,8 +98,8 @@ const state = {
   timeLimitReached: false,
   timerHandle: null,
   tracking: { clicks: 0, tabSwitches: 0 },
-  vision: { status: 'Camera not started', latest: null, samples: 0, calibrated: false },
-  facial: { status: 'Facial expression not started', latest: null, samples: 0 },
+  vision: { status: 'Camera not started', latest: null, samples: 0, calibrated: false, lastUpdatedAt: null },
+  facial: { status: 'Facial expression not started', latest: null, samples: 0, lastUpdatedAt: null },
   lastInteractionAt: Date.now(),
   authToken: '',
   authRole: '',
@@ -120,7 +147,6 @@ const CAMERA_EMOTIONS = [
 ];
 
 
-let monitoringTimer = null;
 let dashboardTimer = null;
 const keyboardTracker = new KeyboardTracker({
   pauseThresholdMs: 3000,
@@ -181,6 +207,8 @@ function saveParticipantState() {
     participantSessionToken: state.participantSessionToken,
     current: state.current,
     subquestion: state.subquestion,
+    questions,
+    questionCatalogVersion: QUESTION_CATALOG_VERSION,
     selectedLLM: state.selectedLLM,
     started: state.started,
     startTime: state.startTime,
@@ -212,6 +240,7 @@ function resetParticipantSession() {
   state.participantSessionToken = '';
   state.current = 0;
   state.subquestion = 0;
+  questions = DEFAULT_QUESTIONS;
   state.selectedLLM = '';
   state.started = false;
   state.startTime = null;
@@ -234,7 +263,8 @@ function resetParticipantSession() {
   state.assessmentStage = 'login';
   state.timeLimitReached = false;
   state.tracking = { clicks: 0, tabSwitches: 0 };
-  state.facial = { status: 'Facial expression not started', latest: null, samples: 0 };
+  state.vision = { status: 'Camera not started', latest: null, samples: 0, calibrated: false, lastUpdatedAt: null };
+  state.facial = { status: 'Facial expression not started', latest: null, samples: 0, lastUpdatedAt: null };
 
   stopBehaviorSecondTracking();
   behaviorSecondBuffer = null;
@@ -249,14 +279,19 @@ function restoreParticipantState() {
     const saved = JSON.parse(sessionStorage.getItem(PARTICIPANT_STATE_KEY) || 'null');
     if (!saved?.participant || !saved.participantSessionToken) return false;
     Object.assign(state, saved);
+    if (saved.questionCatalogVersion === QUESTION_CATALOG_VERSION && Array.isArray(saved.questions) && saved.questions.length === 3) {
+      questions = saved.questions;
+    } else {
+      questions = DEFAULT_QUESTIONS;
+    }
     state.currentQuestionNasaTlx = saved.currentQuestionNasaTlx || {};
     state.assessmentStage = saved.assessmentStage || (saved.started ? 'exam' : 'instructions');
     state.finishing = false;
     state.chatStreaming = false;
     state.submitting = false;
     state.codeRunning = false;
-    state.vision = { status: 'Camera will reconnect after refresh', latest: null, samples: 0, calibrated: false };
-    state.facial = { status: 'Facial expression will reconnect after refresh', latest: null, samples: 0 };
+    state.vision = { status: 'Camera will reconnect after refresh', latest: null, samples: 0, calibrated: false, lastUpdatedAt: null };
+    state.facial = { status: 'Facial expression will reconnect after refresh', latest: null, samples: 0, lastUpdatedAt: null };
     return true;
   } catch (_error) {
     clearParticipantState();
@@ -285,9 +320,9 @@ async function resumeParticipantState() {
   // its server-side start event.
   state.started = questionWasStarted;
   state.trackingActive = true;
-  state.trackingStartedAt = state.sessionStart
-    ? new Date(state.sessionStart).getTime()
-    : Date.now();
+  state.trackingStartedAt = state.started && state.startTime
+    ? state.startTime
+    : null;
   try {
     await startVisionCamera();
     startSharedTrackingCapture();
@@ -378,18 +413,6 @@ document.addEventListener('mousemove', event => {
 }, { passive: true });
 
 
-let behaviorScrollTimer = null;
-let behaviorPendingScrollDirs = [];
-
-function finishBehaviorScrollAction() {
-  if (!behaviorPendingScrollDirs.length || !behaviorSecondBuffer) return;
-  const dirs = [...new Set(behaviorPendingScrollDirs)];
-  if (dirs.includes('up')) behaviorSecondBuffer.scroll_up_count++;
-  if (dirs.includes('down')) behaviorSecondBuffer.scroll_down_count++;
-  behaviorSecondBuffer.scroll_count++;
-  behaviorPendingScrollDirs = [];
-}
-
 document.addEventListener('wheel', event => {
   if (!state.started || !state.startTime || !state.participant || event.deltaY === 0) return;
 
@@ -398,12 +421,9 @@ document.addEventListener('wheel', event => {
   if (!behaviorSecondBuffer) return;
 
   behaviorSecondBuffer.mouse_active = true;
-  behaviorPendingScrollDirs.push(event.deltaY > 0 ? 'down' : 'up');
-
-  clearTimeout(behaviorScrollTimer);
-  behaviorScrollTimer = setTimeout(() => {
-    finishBehaviorScrollAction();
-  }, 750);
+  if (event.deltaY > 0) behaviorSecondBuffer.scroll_down_count++;
+  else behaviorSecondBuffer.scroll_up_count++;
+  behaviorSecondBuffer.scroll_count++;
 }, { passive: true });
 
 function renderLogin() {
@@ -514,9 +534,6 @@ function renderLogin() {
       state.participantSessionToken = result.participant_session_token;
       saveParticipantState();
       state.lastInteractionAt = Date.now();
-      clearInterval(monitoringTimer);
-      monitoringTimer = setInterval(() => sendMonitoringHeartbeat('active'), 10000);
-      sendMonitoringHeartbeat('active').catch(error => console.warn('Monitoring heartbeat failed:', error));
       renderInstructions();
     } catch (error) {
       document.getElementById('loginError').textContent = `Unable to start: ${error.message}`;
@@ -537,25 +554,30 @@ function renderInstructions() {
     try {
       await startVisionCamera();
       const assessmentStartedAt = new Date().toISOString();
-      await safePost('/sessions/assessment-start', {
+      const assessment = await safePost('/sessions/assessment-start', {
         participant_id: state.participant.participant_id,
         assessment_started_at: assessmentStartedAt,
         camera_permission: 'granted',
         calibration_status: 'not-required'
       }, state.participantSessionToken);
-      state.sessionStart = assessmentStartedAt;
-      state.assessmentDeadline = Date.now() + 60 * 60 * 1000;
+      button.textContent = 'Starting technical assessment...';
+      button.textContent = 'Groq is generating your questionsâ€¦';
+      // The assessment catalog is intentionally hardcoded so question
+      // identity and answer mode remain deterministic.
+      questions = DEFAULT_QUESTIONS;
+      state.sessionStart = assessment.assessment_started_at;
+      state.assessmentDeadline = new Date(assessment.assessment_started_at).getTime() + 60 * 60 * 1000;
       state.assessmentStage = 'exam';
       state.timeLimitReached = false;
       state.trackingActive = true;
-      state.trackingStartedAt = Date.now();
+      state.trackingStartedAt = null;
       saveParticipantState();
       renderExam();
       
 
       startSharedTrackingCapture();
     } catch (error) {
-      state.vision.status = `Camera failed: ${error.message}`;
+      state.vision.status = `Assessment start failed: ${error.message}`;
       button.disabled = false;
       button.textContent = 'Start Assessment';
       const existing = document.getElementById('cameraStartError');
@@ -582,7 +604,11 @@ function renderLlmOption(name, configuredKey) {
 function renderExam() {
   state.assessmentStage = 'exam';
   const q = currentQuestion();
-  const codingQuestion = q.category === 'Coding & Programming';
+  const codingQuestion = q.answerMode === 'code';
+  const answerLabel = q.answerMode === 'code' ? 'Your Final Answer' : 'Your Technical Response';
+  const answerPlaceholder = q.answerMode === 'code'
+    ? 'Paste or write your final answer here...'
+    : 'Explain your approach, assumptions, diagnosis, and proposed solution...';
   app.innerHTML = `
     <div class="exam-shell">
       <header class="exam-top">
@@ -599,7 +625,7 @@ function renderExam() {
           </article>
           ${codingQuestion ? `<article class="card panel">
             <div class="section-label">Online Code Compiler</div>
-            <p class="compiler-note">Choose Java or Python, then run your code in an external sandbox before submitting. Java programs must use <code>public class Main</code>.</p>
+             <p class="compiler-note">Choose Java or Python, then run your code in an external sandbox before submitting. Java runs use <code>public class Main</code>; a different public class name is normalized automatically.</p>
             <label class="compiler-input-label" for="compilerLanguage">Programming language</label>
             <select id="compilerLanguage" class="compiler-language" ${state.started ? '' : 'disabled'}><option value="java" ${state.compilerLanguage === 'java' ? 'selected' : ''}>Java</option><option value="python" ${state.compilerLanguage === 'python' ? 'selected' : ''}>Python</option></select>
             <textarea id="codeEditor" class="code-editor" spellcheck="false" placeholder="${state.compilerLanguage === 'java' ? 'public class Main {\n  public static void main(String[] args) {\n    // write your code here\n  }\n}' : 'print(\"Hello, world!\")'}" ${state.started ? '' : 'disabled'}>${escapeHtml(state.codeDraft)}</textarea>
@@ -608,8 +634,8 @@ function renderExam() {
             <div class="actions"><button class="secondary" id="runCode" ${state.started && !state.codeRunning ? '' : 'disabled'}>${state.codeRunning ? 'Running…' : 'Run Code'}</button></div>
             ${renderCompilerResult()}</article>` : ''}
           <article class="card panel">
-            <div class="section-label">Your Final Answer</div>
-            <textarea id="answer" class="answer-box" placeholder="Paste or write your final answer here..." ${state.started ? '' : 'disabled'}>${escapeHtml(state.answerDraft)}</textarea>
+            <div class="section-label">${answerLabel}</div>
+            <textarea id="answer" class="answer-box" placeholder="${answerPlaceholder}" ${state.started ? '' : 'disabled'}>${escapeHtml(state.answerDraft)}</textarea>
             <div class="actions"><button class="success-btn" id="submitAnswer" ${state.submitting ? 'disabled' : ''}>${state.submitting ? 'Submitting...' : 'Submit Answer'}</button></div>
             <div class="error" id="examError"></div>
           </article>
@@ -651,6 +677,10 @@ function renderExam() {
 function renderVisionMetrics() {
   const eye = state.vision.latest;
   const facial = state.facial.latest;
+  const now = Date.now();
+  const eyeAge = state.vision.lastUpdatedAt === null ? null : Math.max(0, now - state.vision.lastUpdatedAt);
+  const facialAge = state.facial.lastUpdatedAt === null ? null : Math.max(0, now - state.facial.lastUpdatedAt);
+  const freshness = `Eye ${eyeAge !== null && eyeAge <= 3000 ? 'live' : 'stale'}${eyeAge === null ? '' : ` (${Math.round(eyeAge / 1000)}s ago)`} · Facial ${facialAge !== null && facialAge <= 3000 ? 'live' : 'stale'}${facialAge === null ? '' : ` (${Math.round(facialAge / 1000)}s ago)`}`;
 
   if (!eye && !facial) {
     return `<div class="vision-status"><strong>Tracking:</strong> ${escapeHtml(state.vision.status || 'Starting')} · ${escapeHtml(state.facial.status || 'Starting')}</div><small>Eye and facial metrics will appear shortly after Start Assessment.</small>`;
@@ -708,7 +738,7 @@ function renderVisionMetrics() {
   </span>
 `;
 
-  return `<div class="vision-metrics">${eyeMetrics}${facialMetrics}</div>`;
+  return `<div class="vision-metrics">${eyeMetrics}${facialMetrics}</div><small class="vision-freshness">${escapeHtml(freshness)}. Values are current only when marked live.</small>`;
 }
 
 function refreshVisionMetrics() {
@@ -1110,7 +1140,10 @@ async function flushUnmatchedMultimodalSeconds(questionId) {
   });
 
   for (const key of matchingKeys) {
-    await trySaveMultimodalSecond(key, true);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await trySaveMultimodalSecond(key, true);
+      if (!completedCameraSeconds.has(key) && !completedBehaviorSeconds.has(key)) break;
+    }
   }
 
   await waitForMultimodalSaves();
@@ -1373,8 +1406,6 @@ function currentBehaviorSecond(now = Date.now()) {
 async function saveBehaviorSecond(buffer) {
   if (!buffer) return;
 
-  finishBehaviorScrollAction();
-
   // Avoid long floating-point tails from pointer-distance accumulation.
   buffer.cursor_distance_px = roundMetric(buffer.cursor_distance_px);
 
@@ -1429,6 +1460,7 @@ async function captureSharedTrackingFrame() {
   if (
     !state.vision.calibrated ||
     !state.trackingActive ||
+    !state.started ||
     !(state.trackingStartedAt || state.startTime) ||
     state.submitting ||
     state.finishing ||
@@ -1496,10 +1528,7 @@ async function captureSharedTrackingFrame() {
 
     const frameId = ++sharedFrameId;
 
-    const elapsedMs = Math.max(
-      0,
-      now - (state.trackingStartedAt || state.startTime)
-    );
+    const elapsedMs = Math.max(0, now - state.startTime);
 
     const elapsedSecond =
       Math.floor(elapsedMs / 1000) + 1;
@@ -1551,7 +1580,10 @@ async function captureSharedTrackingFrame() {
 
             // Persist every analyzed Eye frame for the dedicated Eye Tracking
             // Admin table and CSV export.
-            persist: true
+            // Raw frames are unnecessary for the synchronized aggregates.
+            // Keep the legacy endpoint available, but do not create a 5 FPS
+            // database stream during normal assessment capture.
+            persist: false
           },
           state.participantSessionToken
         ),
@@ -1580,6 +1612,7 @@ async function captureSharedTrackingFrame() {
         };
 
         state.vision.samples++;
+        state.vision.lastUpdatedAt = Date.now();
 
         state.vision.status =
           result.metrics?.face_detected
@@ -1615,6 +1648,7 @@ async function captureSharedTrackingFrame() {
         response.frame_result || {};
 
       state.facial.samples++;
+      state.facial.lastUpdatedAt = Date.now();
 
       state.facial.latest = {
 
@@ -1707,6 +1741,8 @@ async function captureSharedTrackingFrame() {
         ? (facialResult.value?.frame_result || null)
         : null;
 
+    if (state.finishing || !state.started || !state.startTime) return;
+
     await addFrameToCameraSecondBuffer(
       {
         participant_id: commonFrameData.participant_id,
@@ -1729,29 +1765,6 @@ async function captureSharedTrackingFrame() {
   }
 }
 
-async function sendMonitoringHeartbeat(status = 'active') {
-  if (!state.participant) return;
-  const q = currentQuestion();
-  const completedParts = questions.slice(0, state.current).reduce((total, question) => total + question.subquestions.length, 0) + state.subquestion;
-  const totalParts = questions.reduce((total, question) => total + question.subquestions.length, 0);
-  const progressPercent = status === 'completed' ? 100 : Math.round(completedParts / totalParts * 1000) / 10;
-  return safePut('/monitoring/heartbeat', {
-    participant_id: state.participant.participant_id,
-    status,
-    question_id: q.id,
-    question_number: state.current + 1,
-    subquestion_number: state.subquestion + 1,
-    progress_percent: progressPercent,
-    question_started: state.started,
-    inactivity_seconds: Math.floor((Date.now() - state.lastInteractionAt) / 1000),
-    session_duration_seconds: Math.max(0, Math.floor((Date.now() - new Date(state.sessionStart).getTime()) / 1000)),
-    tab_switches: state.tracking.tabSwitches,
-    vision_status: state.vision.status,
-    fatigue: state.vision.latest?.fatigue || 'unknown',
-    captured_at: new Date().toISOString()
-  }, state.participantSessionToken);
-}
-
 function renderMessages() {
   if (!state.messages.length && state.selectedLLM) {
     const firstName = escapeHtml((state.participant?.full_name || 'there').trim().split(/\s+/)[0]);
@@ -1760,7 +1773,29 @@ function renderMessages() {
     return `<div class="model-welcome"><div class="model-welcome-icon model-${state.selectedLLM.toLowerCase()}">${modelIcon}</div><h3>Hello ${firstName}, how can I help you today?</h3><p>You are now using ${modelName}. Type your question below to get started.</p></div>`;
   }
   if (!state.messages.length) return `<div class="model-welcome"><h3>Choose your AI assistant</h3><p>Select ChatGPT, Ollama, or Groq to begin.</p></div>`;
-  return state.messages.map(m=>`<div class="message ${m.role}">${escapeHtml(m.content)}</div>`).join('');
+  return state.messages.map(m=>`<div class="message ${m.role}">${m.role === 'assistant' ? renderAssistantMessage(m.content) : escapeHtml(m.content)}</div>`).join('');
+}
+
+function renderAssistantMessage(content) {
+  // Escape first, then format a deliberately small Markdown subset. Code
+  // fences are extracted before inline formatting so ```python never leaks
+  // into the visible answer and code content cannot become HTML.
+  let formatted = escapeHtml(String(content || ''));
+  const codeBlocks = [];
+  formatted = formatted.replace(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g, (_match, language, code) => {
+    const label = language.trim()
+      ? `<span class="guidance-code-language">${language.trim()}</span>`
+      : '';
+    const index = codeBlocks.push(`<pre class="guidance-code">${label}<code>${code.trim()}</code></pre>`) - 1;
+    return `@@COGNITRACK_CODE_${index}@@`;
+  });
+  formatted = formatted
+    .replace(/^###?\s+(.+)$/gm, '<strong class="guidance-heading">$1</strong>')
+    .replace(/^\s*[-*]\s+(.+)$/gm, '<span class="guidance-bullet">• $1</span>')
+    .replace(/^(\d+)\.\s+(.+)$/gm, '<span class="guidance-step"><strong>$1.</strong> $2</span>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/`([^`\r\n]+)`/g, '<code>$1</code>');
+  return formatted.replace(/@@COGNITRACK_CODE_(\d+)@@/g, (_match, index) => codeBlocks[Number(index)] || '');
 }
 function renderCompilerResult() {
   if (!state.compilerResult) return '';
@@ -1867,7 +1902,11 @@ async function startCurrentQuestion(q) {
     startBehaviorSecondTracking();
 
     state.facial.latest = null;
+    state.facial.lastUpdatedAt = null;
     state.facial.status = 'Collecting facial-expression frames';
+    state.vision.latest = null;
+    state.vision.lastUpdatedAt = null;
+    state.vision.status = 'Collecting eye-tracking frames';
     keyboardTracker.reset(startTime);
     mouseTracker.start(startTime);
     renderExam();
@@ -1993,6 +2032,8 @@ async function sendChat() {
     question_part: q.questionPart,
     trial_number: state.current * questions[state.current].subquestions.length + state.subquestion + 1,
     provider: state.selectedLLM,
+    programming_language: q.answerMode === 'code' ? state.compilerLanguage : '',
+    code_draft: q.answerMode === 'code' ? state.codeDraft : '',
     message: text,
     history: state.messages.map(message => ({ ...message }))
   };
@@ -2052,6 +2093,12 @@ async function submitCurrentAnswer() {
 
   // Finish the final Camera second.
   await waitForSharedCaptureIdle();
+  if (sharedCaptureInFlight) {
+    state.submitting = false;
+    renderExam();
+    showExamError('Camera analysis is still finishing. Please retry submission in a moment.');
+    return;
+  }
   await flushCameraSecondBuffer();
 
   // Finish the final Keyboard + Mouse + Prompt second.
@@ -2107,6 +2154,10 @@ async function submitCurrentAnswer() {
   mouseTracker.stop();
   state.answers.push(record);
   state.currentQuestionWorkloadRating = null;
+  state.started = false;
+  state.trackingActive = false;
+  state.startTime = null;
+  state.submitting = false;
   renderPerQuestionWorkloadRating(activeQuestionId, state.current + 1);
 }
 
@@ -2215,6 +2266,7 @@ async function submitQuestionWorkloadRatingAndContinue(questionId, taskNumber) {
   if (completedLastSubquestion && completedLastTopic) {
     state.submitting = false;
     state.started = false;
+    state.trackingActive = false;
     state.startTime = null;
     return finishAssessment(false);
   }
@@ -2314,15 +2366,29 @@ async function finishAssessment(endedEarly) {
         mouseTracker.stop();
       }
     }
-    await safePost('/sessions/complete', payload, state.participantSessionToken);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await safePost('/sessions/complete', payload, state.participantSessionToken);
+        completionError = '';
+        break;
+      } catch (error) {
+        completionError = error.message;
+        if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 500));
+      }
+    }
   } catch (error) {
     completionError = error.message;
-    localStorage.setItem('cognitrack_pending_session', JSON.stringify(payload));
   }
-  if (!completionError) localStorage.removeItem('cognitrack_pending_session');
+  if (completionError) {
+    localStorage.setItem('cognitrack_pending_session', JSON.stringify(payload));
+    state.finishing = false;
+    stopVisionCamera();
+    app.innerHTML = `<div class="success-screen"><div class="card success-card"><div class="success-icon">!</div><h1>Final save needs a retry</h1><p style="color:var(--muted);font-size:18px">Participant ID: ${escapeHtml(String(state.participant?.participant_id || 'Unknown'))}</p><p>The server did not confirm the final save: ${escapeHtml(completionError)}</p><button class="primary" id="retryCompletion" type="button">Retry Final Save</button></div></div>`;
+    document.getElementById('retryCompletion').onclick = () => finishAssessment(endedEarly);
+    return;
+  }
+  localStorage.removeItem('cognitrack_pending_session');
   clearParticipantState();
-  clearInterval(monitoringTimer);
-  await sendMonitoringHeartbeat(endedEarly ? 'ended' : 'completed').catch(error => console.warn('Final monitoring heartbeat failed:', error));
   stopVisionCamera();
   localStorage.setItem('cognitrack_last_session', JSON.stringify(payload));
   if (endedEarly) {
@@ -2368,6 +2434,7 @@ function startDisplayTimer() {
     const minutes = Math.floor((remaining % 3600) / 60);
     const seconds = remaining % 60;
     timer.textContent = `${String(hours).padStart(2,'0')}:${String(minutes).padStart(2,'0')}:${String(seconds).padStart(2,'0')}`;
+    refreshVisionMetrics();
     timer.classList.toggle('time-up', remaining === 0);
     timer.title = remaining === 0 ? 'Assessment time has ended.' : 'Time remaining for the assessment';
     if (remaining === 0 && !state.timeLimitReached) {
@@ -2722,10 +2789,10 @@ function renderRoleLogin(role, dashboardMode = 'individual') {
 
 function renderRoleDashboard(role, dashboardMode = 'individual') {
   const roleName = role === 'admin' ? 'Admin' : 'Host';
-  const dashboardTitle = role === 'admin' ? 'Administrator Data Dashboard' : 'Host Agent Orchestration Console';
+  const dashboardTitle = role === 'admin' ? 'Administrator Data Dashboard' : 'Host Data Console';
   const dashboardDescription = role === 'admin'
-    ? 'Platform-wide participant, session, answer, chat, eye, keyboard, and monitoring information.'
-    : 'The Host Agent dispatches each heartbeat to specialist agents and combines their findings for human review.';
+    ? 'Platform-wide participant, session, answer, chat, eye, facial, mouse, keyboard, and prompting information.'
+    : 'Review participant progress and the five supported cognitive-load signals.';
   app.innerHTML = `
     <div class="role-page">
       <header class="topbar">
@@ -2778,7 +2845,7 @@ async function refreshDashboard() {
       <section class="monitor-layout">
         <article class="card panel monitor-table-card">
           <div class="section-label">Live Participant Activity</div>
-          ${participants.length ? `<div class="monitor-table"><table><thead><tr><th>Participant ID</th><th>Current task</th><th>Status</th><th>Progress</th><th>Time in application</th><th>Attention</th></tr></thead><tbody>${participants.map(renderHostParticipantRow).join('')}</tbody></table></div>` : '<p>No participant has started an assessment yet.</p>'}
+          ${participants.length ? `<div class="monitor-table"><table><thead><tr><th>Participant ID</th><th>Status</th><th>Progress</th><th>Time in application</th></tr></thead><tbody>${participants.map(renderHostParticipantRow).join('')}</tbody></table></div>` : '<p>No participant has started an assessment yet.</p>'}
         </article>
       </section>`;
     } else {
@@ -3209,14 +3276,11 @@ function formatDuration(totalSeconds) {
 }
 
 function renderHostParticipantRow(item) {
-  const attention = item.watcher_state === 'attention' ? 'Needs review' : 'Normal';
   return `<tr>
     <td><strong>${escapeHtml(String(item.participant_id))}</strong></td>
-    <td>${escapeHtml(String(item.question_id || 'Not started'))}</td>
     <td><span class="monitor-state">${escapeHtml(String(item.status))}</span></td>
     <td>${Number(item.progress_percent || 0).toFixed(1)}%</td>
-    <td><strong>${formatDuration(item.session_duration_seconds)}</strong></td>
-    <td><span class="monitor-state">${attention}</span></td>
+    <td><strong>${formatDuration(item.time_spent_seconds)}</strong></td>
   </tr>`;
 }
 
